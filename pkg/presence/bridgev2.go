@@ -34,8 +34,8 @@ func SetGhostPresence(ctx context.Context, ghost *bridgev2.Ghost, p event.Presen
 	if !ok || as.Matrix == nil {
 		return fmt.Errorf("ghost intent is %T, not an appservice intent", ghost.Intent)
 	}
-	if err := as.Matrix.EnsureRegistered(ctx); err != nil {
+	if err := as.Matrix().EnsureRegistered(ctx); err != nil {
 		return fmt.Errorf("failed to ensure ghost is registered: %w", err)
 	}
-	return as.Matrix.SetPresence(ctx, mautrix.ReqPresence{Presence: p})
+	return as.Matrix().SetPresence(ctx, mautrix.ReqPresence{Presence: p})
 }

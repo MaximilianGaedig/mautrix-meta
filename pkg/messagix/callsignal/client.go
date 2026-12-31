@@ -226,7 +226,7 @@ func (c *Client) connectLoop(ctx context.Context) {
 	}
 }
 
-func (c *Client) onConnect(ctx context.Context, _ func(error)) error {
+func (c *Client) onConnect(ctx context.Context, _ *dgw.Socket, _ func(error)) error {
 	stream, err := c.socket.EstablishStream(ctx, dgw.StreamInit{
 		Parameters: []byte(rtcsignal.RPSignalingEstablishParam),
 		LogName:    "rpsignaling",
@@ -234,7 +234,7 @@ func (c *Client) onConnect(ctx context.Context, _ func(error)) error {
 			c.handlePayload(ctx, payload)
 			return nil
 		},
-		OnClose: func() {
+		OnClose: func(dgw.EndOfDataReason) {
 			zerolog.Ctx(ctx).Debug().Msg("rpsignaling stream closed by server")
 			c.socket.ForceReconnect()
 		},

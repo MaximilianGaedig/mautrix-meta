@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,12 +39,18 @@ type HTTPClient struct {
 	HTTPSettings    exhttp.ClientSettings
 	ownedTransport  *req.Transport
 	uploadHTTP      *http.Client
+	lsSyncHTTP      *http.Client
 	websocketClient *http.Client
 	proxyAddr       string
-	GetNewProxy     func(reason string) (string, error)
+	proxyLock       sync.Mutex
+	GetNewProxy     func(ctx context.Context, reason string) (string, error)
 	instagramNative atomic.Bool
 
 	LogRedactedLoginResponses bool
+	USDID                     string
+
+	// OnCookiesUpdated is called after a response changed the stored cookies.
+	OnCookiesUpdated func(ctx context.Context)
 }
 
 type Client interface {
@@ -103,6 +111,7 @@ func (c *HTTPClient) SetConfig(settings exhttp.ClientSettings) {
 	}
 	reqClient := c.newReqClient()
 	uploadReqClient := c.newReqClient()
+	lsSyncReqClient := c.newReqClient()
 	wsClient := req.C().ImpersonateChrome()
 	forceHTTP1ChromeFingerprint(wsClient)
 	if DisableTLSVerification {
@@ -114,12 +123,16 @@ func (c *HTTPClient) SetConfig(settings exhttp.ClientSettings) {
 	oldHTTP := c.HTTP
 	oldTransport := c.ownedTransport
 	oldUploadHTTP := c.uploadHTTP
+	oldLSSyncHTTP := c.lsSyncHTTP
 	c.websocketClient = req.WithTransportOverride(c.HTTPSettings.WithGlobalTimeout(WebsocketHandshakeTimeout), wsClient).Compile()
 	c.HTTP = req.WithTransportOverride(c.HTTPSettings, reqClient).Compile()
 	c.ownedTransport = reqClient.GetTransport()
 	uploadSettings := c.HTTPSettings.WithGlobalTimeout(MediaUploadTimeout).WithResponseHeaderTimeout(MediaUploadTimeout)
 	c.uploadHTTP = req.WithTransportOverride(uploadSettings, uploadReqClient).Compile()
 	c.uploadHTTP.CheckRedirect = c.checkHTTPRedirect
+	lsSyncSettings := c.HTTPSettings.WithGlobalTimeout(LightspeedSyncTimeout).WithResponseHeaderTimeout(LightspeedSyncHeaderTimeout)
+	c.lsSyncHTTP = req.WithTransportOverride(lsSyncSettings, lsSyncReqClient).Compile()
+	c.lsSyncHTTP.CheckRedirect = c.checkHTTPRedirect
 	c.HTTP.CheckRedirect = c.checkHTTPRedirect
 	if oldHTTP != nil && oldHTTP.Transport != oldTransport {
 		c.SetTransportOverride(oldHTTP.Transport)
@@ -130,11 +143,8 @@ func (c *HTTPClient) SetConfig(settings exhttp.ClientSettings) {
 	if oldUploadHTTP != nil {
 		oldUploadHTTP.CloseIdleConnections()
 	}
-
-	if DisableTLSVerification {
-		c.HTTP.Transport.(*http.Transport).TLSClientConfig = &tls.Config{
-			InsecureSkipVerify: true,
-		}
+	if oldLSSyncHTTP != nil {
+		oldLSSyncHTTP.CloseIdleConnections()
 	}
 }
 
@@ -146,7 +156,7 @@ func forceHTTP1ChromeFingerprint(c *req.Client) {
 			hostname = addr[:i]
 		}
 
-		spec, err := utls.UTLSIdToSpec(utls.HelloChrome_120)
+		spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to build Chrome uTLS spec: %w", err)
 		}
@@ -155,7 +165,7 @@ func forceHTTP1ChromeFingerprint(c *req.Client) {
 		exts := spec.Extensions[:0]
 		for _, ext := range spec.Extensions {
 			switch e := ext.(type) {
-			case *utls.ApplicationSettingsExtension:
+			case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
 				continue
 			case *utls.ALPNExtension:
 				e.AlpnProtocols = []string{"http/1.1"}
@@ -216,6 +226,13 @@ func (c *HTTPClient) uploadClient() *http.Client {
 	return c.uploadHTTP
 }
 
+func (c *HTTPClient) lsSyncClient() *http.Client {
+	if c.HTTP.Transport != c.ownedTransport {
+		return c.HTTP
+	}
+	return c.lsSyncHTTP
+}
+
 func (c *HTTPClient) SetProxy(proxyAddr string) error {
 	if c == nil {
 		return nil
@@ -235,12 +252,34 @@ func (c *HTTPClient) SetProxy(proxyAddr string) error {
 	return nil
 }
 
-func (c *HTTPClient) UpdateProxy(reason string) bool {
+func (c *HTTPClient) UpdateProxy(ctx context.Context, reason string) bool {
 	if c == nil || c.GetNewProxy == nil {
 		return true
 	}
-	if proxyAddr, err := c.GetNewProxy(reason); err != nil {
+	if proxyAddr, err := c.GetNewProxy(ctx, reason); err != nil {
 		c.log.Err(err).Str("reason", reason).Msg("Failed to get new proxy")
+		return false
+	} else if err = c.SetProxy(proxyAddr); err != nil {
+		c.log.Err(err).Str("reason", reason).Msg("Failed to set new proxy")
+		return false
+	}
+	return true
+}
+
+func (c *HTTPClient) changeProxyAfter(ctx context.Context, prevProxy, reason string) bool {
+	if c.GetNewProxy == nil {
+		return false
+	}
+	c.proxyLock.Lock()
+	defer c.proxyLock.Unlock()
+	if c.proxyAddr != prevProxy {
+		return true
+	}
+	proxyAddr, err := c.GetNewProxy(ctx, reason)
+	if err != nil {
+		c.log.Err(err).Str("reason", reason).Msg("Failed to get new proxy")
+		return false
+	} else if proxyAddr == prevProxy {
 		return false
 	} else if err = c.SetProxy(proxyAddr); err != nil {
 		c.log.Err(err).Str("reason", reason).Msg("Failed to set new proxy")
@@ -252,6 +291,8 @@ func (c *HTTPClient) UpdateProxy(reason string) bool {
 var DisableTLSVerification = false
 var WebsocketHandshakeTimeout = 20 * time.Second
 var MediaUploadTimeout = 5 * time.Minute
+var LightspeedSyncHeaderTimeout = 60 * time.Second
+var LightspeedSyncTimeout = 90 * time.Second
 
 func (c *HTTPClient) GetWebsocketDialer() *websocket.DialOptions {
 	if c == nil {
@@ -369,6 +410,7 @@ var (
 	ErrResponseReadFailed       = errors.New("failed to read response body")
 	ErrUnexpectedError          = errors.New("server returned unexpected HTTP status")
 	ErrRateLimited              = fmt.Errorf("%w 429", ErrUnexpectedError)
+	ErrPageInternalServerError  = errors.New("page returned internal server error")
 	ErrMaxRetriesReached        = errors.New("maximum retries reached")
 	ErrTooManyRedirects         = errors.New("too many redirects")
 	ErrUserIDIsZero             = fmt.Errorf("%w: user id in initial data is zero", ErrTokenInvalidated)
@@ -396,6 +438,32 @@ func GetErrorRedirectURL(err error) string {
 		return re.URL
 	}
 	return ""
+}
+
+func (c *HTTPClient) instagramNativeAccountError(status int, headers http.Header, body []byte) error {
+	if !c.instagramNative.Load() || status < 400 || headers.Get("authorization") == "" || !bytes.Contains(body, []byte(`_required"`)) {
+		return nil
+	}
+	var resp struct {
+		Message      string `json:"message"`
+		LogoutReason int    `json:"logout_reason"`
+		Challenge    struct {
+			URL string `json:"url"`
+		} `json:"challenge"`
+		CheckpointURL string `json:"checkpoint_url"`
+	}
+	if json.Unmarshal(body, &resp) != nil {
+		return nil
+	}
+	switch resp.Message {
+	case "login_required":
+		return fmt.Errorf("%w: login_required (logout_reason %d)", ErrTokenInvalidated, resp.LogoutReason)
+	case "challenge_required":
+		return RedirectedError{Type: ErrChallengeRequired, URL: resp.Challenge.URL}
+	case "checkpoint_required":
+		return RedirectedError{Type: ErrCheckpointRequired, URL: resp.CheckpointURL}
+	}
+	return nil
 }
 
 func accountVerificationPath(path string) (challenge, checkpoint bool) {
@@ -448,7 +516,7 @@ func (c *HTTPClient) checkHTTPRedirect(req *http.Request, via []*http.Request) e
 		return RedirectedError{Type: ErrChallengeRequired, URL: req.URL.String()}
 	} else if req.URL.Path == "/accounts/suspended/" {
 		return RedirectedError{Type: ErrAccountSuspended, URL: req.URL.String()}
-	} else if req.URL.Path == "/consent/" || strings.HasPrefix(req.URL.Path, "/privacy/consent/") {
+	} else if req.URL.Path == "/consent/" || req.URL.Path == "/terms/unblock/" || strings.HasPrefix(req.URL.Path, "/privacy/consent/") {
 		return RedirectedError{Type: ErrConsentRequired, URL: req.URL.String()}
 	} else if checkpointRedirect {
 		return RedirectedError{Type: ErrCheckpointRequired, URL: req.URL.String()}
@@ -478,9 +546,12 @@ func (c *HTTPClient) MakeRequest(
 	})
 }
 
+func IsClientHTTPError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "error from client: ")
+}
+
 func isClientHTTP(resp *http.Response, err error) bool {
-	return (err != nil && strings.Contains(err.Error(), "error from client: ")) ||
-		(resp != nil && resp.Proto == "MauClientHTTP/1.0")
+	return IsClientHTTPError(err) || (resp != nil && resp.Proto == "MauClientHTTP/1.0")
 }
 
 func (c *HTTPClient) makeRequest(
@@ -494,9 +565,12 @@ func (c *HTTPClient) makeRequest(
 	logContext func(e *zerolog.Event) *zerolog.Event,
 ) (*http.Response, []byte, error) {
 	var attempts int
+	var changedProxy bool
+	var rateLimitErr error
 	for {
 		attempts++
 		start := time.Now()
+		proxyAddr := c.proxyAddr
 		resp, respDat, err := c.makeRequestOnce(ctx, getClient(), url, method, headers, payload, contentType)
 		dur := time.Since(start)
 		if err == nil {
@@ -507,6 +581,18 @@ func (c *HTTPClient) makeRequest(
 				Int("status_code", resp.StatusCode).
 				Msg("Request successful")
 			return resp, respDat, nil
+		} else if errors.Is(err, ErrRateLimited) && !changedProxy && !isClientHTTP(resp, err) && ctx.Err() == nil && c.changeProxyAfter(ctx, proxyAddr, "rate_limited") {
+			changedProxy = true
+			rateLimitErr = err
+			logContext(c.log.Warn().Err(err)).
+				Str("url", url).
+				Str("method", method).
+				Dur("duration", dur).
+				Msg("Request rate limited, retrying with new proxy")
+			if ctx.Err() != nil {
+				return resp, respDat, err
+			}
+			continue
 		} else if attempts > MaxHTTPRetries {
 			logContext(c.log.Err(err)).
 				Str("url", url).
@@ -523,6 +609,9 @@ func (c *HTTPClient) makeRequest(
 				Str("method", method).
 				Dur("duration", dur).
 				Msg("Request failed, cannot be retried")
+			if rateLimitErr != nil && ctx.Err() != nil && !errors.Is(err, ErrRateLimited) {
+				return resp, respDat, fmt.Errorf("%w: %w", rateLimitErr, err)
+			}
 			return resp, respDat, err
 		}
 		backoff := time.Duration(attempts) * 3 * time.Second
@@ -538,6 +627,9 @@ func (c *HTTPClient) makeRequest(
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
+			if rateLimitErr != nil {
+				return resp, nil, fmt.Errorf("%w: %w", rateLimitErr, ctx.Err())
+			}
 			return resp, nil, ctx.Err()
 		}
 	}
@@ -585,7 +677,9 @@ func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Clien
 		if challengePath || checkpointPath {
 			err = errors.Unwrap(err)
 		}
-		c.UpdateProxy(fmt.Sprintf("http request error: %v", err.Error()))
+		if ctx.Err() == nil {
+			c.UpdateProxy(ctx, fmt.Sprintf("http request error: %v", err.Error()))
+		}
 		return nil, nil, fmt.Errorf("%w: %w", ErrRequestFailed, err)
 	}
 	responseBody, readErr := io.ReadAll(response.Body)
@@ -593,6 +687,8 @@ func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Clien
 		return response, responseBody, ErrRateLimited
 	} else if readErr != nil {
 		return response, nil, fmt.Errorf("%w: %w", ErrResponseReadFailed, readErr)
+	} else if err = c.instagramNativeAccountError(response.StatusCode, headers, responseBody); err != nil {
+		return response, responseBody, err
 	}
 
 	if response.StatusCode >= 400 {
@@ -606,18 +702,44 @@ func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Clien
 func (c *HTTPClient) fetchPageData(ctx context.Context, page string) ([]byte, error) {
 	headers := c.BuildHeaders(true, true)
 	//headers.Set("host", m.client.getEndpoint("host"))
-	response, responseBody, err := c.MakeRequest(ctx, page, "GET", headers, nil, types.NONE)
+	response, responseBody, err := c.makeRequest(ctx, c.GetHTTPClient, page, "GET", headers, nil, types.NONE, func(e *zerolog.Event) *zerolog.Event {
+		return e.Strs("cookie_names", c.parent.GetCookies().GetNames())
+	})
 	if response != nil {
-		c.parent.GetCookies().UpdateFromResponse(response)
+		c.updateCookies(ctx, response)
 		if err != nil && c.LogRedactedLoginResponses {
 			evt := c.log.Debug().
 				Str("url", page).
 				Int("status_code", response.StatusCode).
-				Str("content_type", response.Header.Get("content-type"))
+				Str("content_type", response.Header.Get("content-type")).
+				Strs("cookie_names", c.parent.GetCookies().GetNames())
 			AddRedactedResponse(evt, responseBody).Msg("Page request failed")
+		}
+		if errors.Is(err, ErrUnexpectedError) && response.StatusCode == http.StatusInternalServerError {
+			err = fmt.Errorf("%w: %w", ErrPageInternalServerError, err)
 		}
 	}
 	return responseBody, err
+}
+
+func (c *HTTPClient) updateCookies(ctx context.Context, resp *http.Response) {
+	update := c.parent.GetCookies().UpdateFromResponse(resp)
+	if !update.Changed || c.OnCookiesUpdated == nil {
+		return
+	} else if update.RemovedSession || isAccountRedirect(resp) {
+		c.log.Debug().
+			Int("status_code", resp.StatusCode).
+			Bool("removed_session", update.RemovedSession).
+			Msg("Not reporting cookie changes from a response that ended the session or redirected away")
+		return
+	}
+	c.OnCookiesUpdated(ctx)
+}
+
+// Redirects only reach this point when checkHTTPRedirect refused to follow them
+// (login, checkpoint, challenge, consent and suspension pages).
+func isAccountRedirect(resp *http.Response) bool {
+	return resp.StatusCode >= 300 && resp.StatusCode < 400
 }
 
 func (c *HTTPClient) BuildHeaders(withCookies, isSecFetchDocument bool) http.Header {
@@ -681,8 +803,8 @@ func (c *HTTPClient) addInstagramHeaders(h *http.Header) {
 	}
 
 	if c.configs.BrowserConfigTable != nil {
-		if c.parent.GetCookies().IGWWWClaim != "" {
-			h.Set("x-ig-www-claim", c.parent.GetCookies().IGWWWClaim)
+		if wwwClaim := c.parent.GetCookies().GetWWWClaim(); wwwClaim != "" {
+			h.Set("x-ig-www-claim", wwwClaim)
 		}
 		h.Set("x-ig-app-id", c.configs.BrowserConfigTable.CurrentUserInitialData.AppID)
 	}

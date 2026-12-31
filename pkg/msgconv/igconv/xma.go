@@ -19,7 +19,9 @@ package igconv
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -30,6 +32,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/shape"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -78,9 +81,12 @@ func (mc *MessageConverter) wrapXMACaption(ctx context.Context, xma *slidetypes.
 	}
 
 	targetURL, err := url.Parse(xma.TargetURL)
+	if err == nil {
+		targetURL = unwrapLinkShim(targetURL)
+	}
 	if err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Str("url", xma.TargetURL).Msg("Failed to parse XMA target URL")
-	} else if targetURL.String() != "" {
+	} else if (targetURL.Scheme == "https" || targetURL.Scheme == "http") && targetURL.Host != "" {
 		fullTargetURL := targetURL.String()
 		targetURL.RawQuery = ""
 		captionHTML += fmt.Sprintf(`<p><a href="%s">%s</a></p>`, html.EscapeString(fullTargetURL), html.EscapeString(targetURL.String()))
@@ -88,7 +94,81 @@ func (mc *MessageConverter) wrapXMACaption(ctx context.Context, xma *slidetypes.
 	if captionHTML == "" {
 		return nil
 	}
+	captionHTML += xmaCTAButtonsHTML(xma.CTAButtons)
 	return ptr.Ptr(format.HTMLToContent(captionHTML))
+}
+
+func unwrapLinkShim(u *url.URL) *url.URL {
+	for range 3 {
+		host := strings.ToLower(u.Host)
+		var raw string
+		switch {
+		case u.Scheme == "fbrpc" && (host == "nativethirdparty" || (host == "facebook" && (u.Path == "/nativethirdparty" || strings.HasPrefix(u.Path, "/nativethirdparty/")))):
+			raw = u.Query().Get("target_url")
+		case (u.Scheme == "http" || u.Scheme == "https") && (host == "l.facebook.com" || host == "l.instagram.com"):
+			raw = u.Query().Get("u")
+		default:
+			return u
+		}
+		target, err := url.Parse(raw)
+		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+			return u
+		}
+		u = target
+	}
+	if u.Scheme == "instagram" && u.Host == "whatsapp" {
+		if realURL, err := url.Parse(u.Query().Get("url")); err == nil && realURL.String() != "" {
+			u = realURL
+		}
+	}
+	if u.Scheme == "whatsapp" {
+		return &url.URL{Scheme: "https", Host: "api.whatsapp.com", Path: "/" + u.Host + u.Path, RawQuery: u.RawQuery}
+	}
+	return u
+}
+
+func xmaCTAButtonsHTML(ctas []*slidetypes.CTAButton) string {
+	var links, buttons []string
+	for _, cta := range ctas {
+		if cta == nil || cta.Title == "" {
+			continue
+		}
+		actionURL, err := url.Parse(cta.ActionURL)
+		if err == nil {
+			actionURL = unwrapLinkShim(actionURL)
+		}
+		if err == nil && (actionURL.Scheme == "https" || actionURL.Scheme == "http") && actionURL.Host != "" {
+			links = append(links, fmt.Sprintf(`<a href="%s">%s</a>`, html.EscapeString(actionURL.String()), html.EscapeString(cta.Title)))
+		} else {
+			buttons = append(buttons, html.EscapeString(cta.Title))
+		}
+	}
+	var out string
+	if len(links) > 0 {
+		out += fmt.Sprintf("<p>%s</p>", strings.Join(links, " - "))
+	}
+	if len(buttons) > 0 {
+		out += fmt.Sprintf("<p>%s<br>Use the Instagram app to click buttons</p>", strings.Join(buttons, " - "))
+	}
+	return out
+}
+
+func wrapXMAHeaderCard(xma *slidetypes.XMAContent) *event.MessageEventContent {
+	if xma.HeaderTitleText == "" && xma.HeaderSubtitleText == "" {
+		return nil
+	}
+	var cardHTML string
+	if xma.HeaderTitleText != "" {
+		cardHTML += fmt.Sprintf("<strong>%s</strong>", html.EscapeString(xma.HeaderTitleText))
+	}
+	if xma.HeaderSubtitleText != "" {
+		if cardHTML != "" {
+			cardHTML += "<br>"
+		}
+		cardHTML += html.EscapeString(xma.HeaderSubtitleText)
+	}
+	cardHTML = "<p>" + cardHTML + "</p>" + xmaCTAButtonsHTML(xma.CTAButtons)
+	return ptr.Ptr(format.HTMLToContent(cardHTML))
 }
 
 func xmaLooksLikeWhatsAppButton(xma *slidetypes.XMAContent) bool {
@@ -101,6 +181,14 @@ func (mc *MessageConverter) wrapXMA(ctx context.Context, xma *slidetypes.XMACont
 	}
 	previewPart := mc.wrapXMAPreviewImage(ctx, xma)
 	captionPart := mc.wrapXMACaption(ctx, xma)
+	if previewPart != nil && captionPart == nil {
+		if buttonsHTML := xmaCTAButtonsHTML(xma.CTAButtons); buttonsHTML != "" {
+			captionPart = ptr.Ptr(format.HTMLToContent(buttonsHTML))
+		}
+	}
+	if previewPart == nil && captionPart == nil {
+		captionPart = wrapXMAHeaderCard(xma)
+	}
 	if previewPart == nil {
 		if captionPart == nil {
 			return nil
@@ -134,6 +222,7 @@ func isNumeric(str string) bool {
 
 type UnresolvedMediaContent struct {
 	Kind      string                     `json:"kind"`
+	MediaType string                     `json:"media_type,omitempty"`
 	Base      *event.MessageEventContent `json:"fi.mau.instagram.base_part,omitempty"`
 	FullTitle string                     `json:"fi.mau.instagram.full_title,omitempty"`
 }
@@ -156,19 +245,33 @@ func (mc *MessageConverter) fetchXMA(ctx context.Context, xma *slidetypes.XMACon
 	if basePart.Extra == nil {
 		basePart.Extra = make(map[string]any)
 	}
-	basePart.Extra["external_url"] = xma.TargetURL
+	targetID, _ := strconv.ParseInt(xma.TargetID, 10, 64)
+	targetURL, _ := url.Parse(xma.TargetURL)
+	if targetURL != nil {
+		targetURL = unwrapLinkShim(targetURL)
+	}
+	if targetURL != nil && (targetURL.Scheme == "https" || targetURL.Scheme == "http") && targetURL.Host != "" {
+		basePart.Extra["external_url"] = targetURL.String()
+	}
 	if xma.TitleText != "" {
 		basePart.Extra["com.beeper.meta.full_post_title"] = xma.TitleText
 	}
-	targetID, _ := strconv.ParseInt(xma.TargetID, 10, 64)
-	targetURL, _ := url.Parse(xma.TargetURL)
 	if targetURL == nil {
 		basePart.Extra["fi.mau.instagram.xma_fetch_status"] = "unrecognized url"
 		return basePart
 	}
-	isStory := strings.HasPrefix(targetURL.Path, "/stories/") && isNumeric(path.Base(targetURL.Path))
+	host := strings.ToLower(targetURL.Hostname())
+	isStory := (host == "instagram.com" || strings.HasSuffix(host, ".instagram.com")) &&
+		strings.HasPrefix(targetURL.Path, "/stories/") && isNumeric(path.Base(targetURL.Path))
 	isMedia := targetID != 0
 	if !isStory && !isMedia {
+		zerolog.Ctx(ctx).Debug().
+			Str("xma_typename", xma.Typename).
+			Str("target_id", xma.TargetID).
+			Str("target_url", xma.TargetURL).
+			Str("preview_layout_type", xma.PreviewLayoutType).
+			Strs("unrecognized_fields", shape.Keys(xma.Unrecognized)).
+			Msg("XMA target isn't a fetchable post or story")
 		basePart.Extra["fi.mau.instagram.xma_fetch_status"] = "unrecognized type"
 		return basePart
 	}
@@ -176,14 +279,20 @@ func (mc *MessageConverter) fetchXMA(ctx context.Context, xma *slidetypes.XMACon
 		basePart.DBMetadata = &metaid.MessageMetadata{}
 	}
 	if !mediadl.ShouldFetchXMA(ctx) {
+		var mediaType string
+		if (xma.PreviewImage != nil && xma.PreviewImage.PreviewImageDecorationType == "REEL") ||
+			(xma.XMAPreviewImage != nil && xma.XMAPreviewImage.PreviewImageDecorationType == "REEL") {
+			mediaType = "video"
+		}
 		basePart.Extra["fi.mau.instagram.xma_fetch_status"] = "skip"
 		basePart.Extra["com.beeper.unresolved_media"] = &UnresolvedMediaContent{
 			Kind:      "permanent",
+			MediaType: mediaType,
 			Base:      filterUnresolvedMediaContent(basePart.Content),
 			FullTitle: xma.TitleText,
 		}
 		basePart.DBMetadata.(*metaid.MessageMetadata).XMAFetchMeta = &metaid.XMAFetchMeta{
-			TargetURL: xma.TargetURL,
+			TargetURL: targetURL.String(),
 			TargetID:  targetID,
 			IsStory:   isStory,
 		}
@@ -259,6 +368,11 @@ func (mc *MessageConverter) FetchUnresolvedXMA(
 	if unresolvedMediaContent.FullTitle != "" {
 		resultPart.Extra["com.beeper.meta.full_post_title"] = unresolvedMediaContent.FullTitle
 	}
+	if resultMeta, ok := resultPart.DBMetadata.(*metaid.MessageMetadata); ok {
+		resultMeta.IGItemID = msgMeta.IGItemID
+		resultMeta.IGClientContext = msgMeta.IGClientContext
+		resultMeta.IGItemType = msgMeta.IGItemType
+	}
 	editPart := resultPart.ToEditPart(msg)
 	if editPart.TopLevelExtra == nil {
 		editPart.TopLevelExtra = make(map[string]any)
@@ -281,9 +395,6 @@ func (mc *MessageConverter) fetchXMAStory(
 		return nil, "fetch fail", err
 	}
 	reel, ok := resp.Reels[reelID]
-	if !ok {
-		return nil, "empty response", fmt.Errorf("got empty XMA story response")
-	}
 	var targetItem *responses.ReelItem
 	for _, item := range reel.Items {
 		if item.Pk.String() == mediaID {
@@ -292,7 +403,20 @@ func (mc *MessageConverter) fetchXMAStory(
 		}
 	}
 	if targetItem == nil {
-		return nil, "item not found in response", fmt.Errorf("no matching reel item found in XMA response")
+		zerolog.Ctx(ctx).Warn().
+			Str("reel_id", reelID).
+			Str("story_media_id", mediaID).
+			Str("status", resp.Status).
+			Int("reels", len(resp.Reels)).
+			Int("reels_media", len(resp.ReelsMedia)).
+			Bool("reel_found", ok).
+			Int("reel_items", len(reel.Items)).
+			Msg("Story not found in reels_media response")
+		fetchStatus := "item not found in response"
+		if !ok {
+			fetchStatus = "empty response"
+		}
+		return nil, fetchStatus, ErrStoryUnavailable
 	}
 	return mc.wrapXMAItem(ctx, &targetItem.Items, targetURL.String(), baseContent, baseDirectMediaMeta, &mediadl.MediaRefreshMeta{
 		StoryMediaID: mediaID,
@@ -301,6 +425,9 @@ func (mc *MessageConverter) fetchXMAStory(
 }
 
 var mediaShortcodeRegex = regexp.MustCompile(`/(?:reel|p)/([a-zA-Z0-9_-]+)/?`)
+
+var ErrPostUnavailable = mautrix.MNotFound.WithMessage("Post isn't available")
+var ErrStoryUnavailable = mautrix.MNotFound.WithMessage("Story isn't available")
 
 func (mc *MessageConverter) fetchXMAMedia(
 	ctx context.Context,
@@ -316,7 +443,9 @@ func (mc *MessageConverter) fetchXMAMedia(
 		mediaShortcode = match[1]
 	}
 	resp, err := cli.FetchMedia(ctx, strconv.FormatInt(targetID, 10), mediaShortcode)
-	if err != nil {
+	if errors.Is(err, instameow.ErrMediaNotFound) {
+		return nil, "not found", ErrPostUnavailable
+	} else if err != nil {
 		return nil, "fetch fail", err
 	} else if len(resp.Items) == 0 {
 		return nil, "empty response", fmt.Errorf("no items found in XMA media fetch response")
@@ -355,7 +484,9 @@ func (mc *MessageConverter) wrapXMAItem(
 			height = video.Height
 		}
 	}
-	if bestURL == "" {
+	if bestURL != "" {
+		LogVideoAudioInfo(ctx, targetItem, bestURL)
+	} else {
 		attachmentType = table.AttachmentTypeImage
 		for _, image := range targetItem.ImageVersions2.Candidates {
 			if image.Width*image.Height > width*height {
@@ -394,4 +525,33 @@ func (mc *MessageConverter) wrapXMAItem(
 	}
 	part.DBMetadata.(*metaid.MessageMetadata).XMAFetched = true
 	return part, "", nil
+}
+
+func LogVideoAudioInfo(ctx context.Context, item *responses.Items, videoURL string) {
+	var efg struct {
+		VencodeTag string `json:"vencode_tag"`
+	}
+	if parsedURL, err := url.Parse(videoURL); err == nil {
+		efgB64 := strings.TrimRight(parsedURL.Query().Get("efg"), "=")
+		if efgJSON, err := base64.RawStdEncoding.DecodeString(efgB64); err == nil {
+			_ = json.Unmarshal(efgJSON, &efg)
+		}
+	}
+	var musicInfo struct {
+		MusicConsumptionInfo struct {
+			ShouldMuteAudio           any `json:"should_mute_audio"`
+			ShouldMuteAudioReasonType any `json:"should_mute_audio_reason_type"`
+		} `json:"music_consumption_info"`
+	}
+	_ = json.Unmarshal(item.ClipsMetadata.MusicInfo, &musicInfo)
+	zerolog.Ctx(ctx).Debug().
+		Str("media_id", item.Pk.String()).
+		Bool("has_audio", item.HasAudio).
+		Str("vencode_tag", efg.VencodeTag).
+		Bool("dash_has_audio", strings.Contains(item.VideoDashManifest, `mimeType="audio/`)).
+		Str("audio_type", item.ClipsMetadata.AudioType).
+		Any("music_should_mute_audio", musicInfo.MusicConsumptionInfo.ShouldMuteAudio).
+		Any("music_should_mute_audio_reason_type", musicInfo.MusicConsumptionInfo.ShouldMuteAudioReasonType).
+		Bool("original_sound_should_mute_audio", item.ClipsMetadata.OriginalSoundInfo.ShouldMuteAudio).
+		Msg("Picked XMA video version")
 }

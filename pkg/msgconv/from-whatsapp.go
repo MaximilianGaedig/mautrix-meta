@@ -17,9 +17,11 @@
 package msgconv
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -59,8 +61,8 @@ import (
 func (mc *MessageConverter) WhatsAppTextToMatrix(ctx context.Context, text *waCommon.MessageText) *bridgev2.ConvertedMessagePart {
 	content := textfmt.MetaToMatrixText(ctx, text.GetText(), nil, mc.getBasicUserInfo)
 	silent := false
-	if len(text.Commands) > 0 {
-		for _, cmd := range text.Commands {
+	if len(text.GetCommands()) > 0 {
+		for _, cmd := range text.GetCommands() {
 			switch cmd.GetCommandType() {
 			case waCommon.Command_SILENT:
 				silent = true
@@ -120,11 +122,13 @@ type AttachmentMessageWithCaption[Integral MediaTransportContainer, Ancillary an
 }
 
 type DirectMediaWhatsApp struct {
-	Key        []byte              `json:"key"`
-	Type       whatsmeow.MediaType `json:"type"`
-	SHA256     []byte              `json:"sha256"`
-	EncSHA256  []byte              `json:"enc_sha256"`
-	DirectPath string              `json:"direct_path"`
+	Key             []byte              `json:"key"`
+	Type            whatsmeow.MediaType `json:"type"`
+	SHA256          []byte              `json:"sha256"`
+	EncSHA256       []byte              `json:"enc_sha256"`
+	DirectPath      string              `json:"direct_path"`
+	ObjectID        string              `json:"object_id,omitempty"`
+	ServerMediaType string              `json:"server_media_type,omitempty"`
 }
 
 func (f *DirectMediaWhatsApp) GetDirectPath() string {
@@ -152,7 +156,7 @@ var (
 	_ whatsmeow.MediaTypeable       = (*DirectMediaWhatsApp)(nil)
 )
 
-type convertFunc func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error)
+type convertFunc func(ctx context.Context, data []byte, mimeType, fileName string) ([]byte, string, string, error)
 
 type userVisibleError struct {
 	Message string
@@ -171,6 +175,7 @@ func convertWhatsAppAttachment[
 	mc *MessageConverter,
 	msg AttachmentMessage[Integral, Ancillary, Transport],
 	mediaType whatsmeow.MediaType,
+	fileName string,
 	convert convertFunc,
 ) (metadata Ancillary, media, caption *bridgev2.ConvertedMessagePart, err error) {
 	var typedTransport Transport
@@ -191,9 +196,23 @@ func convertWhatsAppAttachment[
 		caption = mc.WhatsAppTextToMatrix(ctx, msgWithCaption.GetCaption())
 		caption.Content.MsgType = event.MsgText
 	}
+	serverMediaType := "file"
+	switch typed := untypedTransport.(type) {
+	case *waMediaTransport.ImageTransport:
+		serverMediaType = "image"
+	case *waMediaTransport.StickerTransport:
+		serverMediaType = "sticker"
+	case *waMediaTransport.VideoTransport:
+		serverMediaType = "video"
+		if typed.GetAncillary().GetGifPlayback() {
+			serverMediaType = "gif"
+		}
+	case *waMediaTransport.AudioTransport:
+		serverMediaType = "audio"
+	}
 	metadata = typedTransport.GetAncillary()
 	transport := typedTransport.GetIntegral().GetTransport()
-	media, err = mc.reuploadWhatsAppAttachment(ctx, transport, mediaType, convert)
+	media, err = mc.reuploadWhatsAppAttachment(ctx, transport, mediaType, serverMediaType, fileName, convert)
 	return
 }
 
@@ -217,14 +236,23 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 	ctx context.Context,
 	transport *waMediaTransport.WAMediaTransport,
 	mediaType whatsmeow.MediaType,
+	serverMediaType string,
+	fileName string,
 	convert convertFunc,
 ) (*bridgev2.ConvertedMessagePart, error) {
 	intent := ctx.Value(mediadl.ContextKeyIntent).(bridgev2.MatrixAPI)
 	portal := ctx.Value(mediadl.ContextKeyPortal).(*bridgev2.Portal)
 	paths, _ := ctx.Value(mediadl.ContextKeyWAMediaPaths).(map[string]string)
-	if path := paths[transport.GetAncillary().GetObjectID()]; path != "" && transport.GetIntegral() != nil {
+	if transport.GetIntegral() == nil {
+		return nil, fmt.Errorf("%w: missing media transport", bridgev2.ErrMediaDownloadFailed)
+	}
+	if path := paths[transport.GetAncillary().GetObjectID()]; path != "" {
 		transport = proto.CloneOf(transport)
 		transport.Integral.DirectPath = proto.String(path)
+	}
+	mimeType := transport.GetAncillary().GetMimetype()
+	if !strings.ContainsRune(fileName, '.') {
+		fileName += exmime.ExtensionFromMimetype(mimeType)
 	}
 
 	if mc.DirectMedia {
@@ -240,8 +268,9 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 		}
 		mediaID := metaid.MakeMediaID(metaid.DirectMediaTypeWhatsAppV2, loginID, msgID, partID)
 		content := &event.MessageEventContent{
+			Body: fileName,
 			Info: &event.FileInfo{
-				MimeType: transport.GetAncillary().GetMimetype(),
+				MimeType: mimeType,
 				Size:     int(transport.GetAncillary().GetFileLength()),
 			},
 		}
@@ -251,11 +280,13 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 			return nil, err
 		}
 		directMediaMeta, err := json.Marshal(DirectMediaWhatsApp{
-			Key:        transport.Integral.MediaKey,
-			Type:       mediaType,
-			SHA256:     transport.Integral.FileSHA256,
-			EncSHA256:  transport.Integral.FileEncSHA256,
-			DirectPath: transport.GetIntegral().GetDirectPath(),
+			Key:             transport.Integral.MediaKey,
+			Type:            mediaType,
+			SHA256:          transport.Integral.FileSHA256,
+			EncSHA256:       transport.Integral.FileEncSHA256,
+			DirectPath:      transport.GetIntegral().GetDirectPath(),
+			ObjectID:        transport.GetAncillary().GetObjectID(),
+			ServerMediaType: serverMediaType,
 		})
 		if err != nil {
 			return nil, err
@@ -273,10 +304,8 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", bridgev2.ErrMediaDownloadFailed, err)
 	}
-	var fileName string
-	mimeType := transport.GetAncillary().GetMimetype()
 	if convert != nil {
-		data, mimeType, fileName, err = convert(ctx, data, mimeType)
+		data, mimeType, fileName, err = convert(ctx, data, mimeType, fileName)
 		if err != nil {
 			return nil, err
 		}
@@ -301,10 +330,7 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 }
 
 func (mc *MessageConverter) convertWhatsAppImage(ctx context.Context, image *waConsumerApplication.ConsumerApplication_ImageMessage) (converted, caption *bridgev2.ConvertedMessagePart, err error) {
-	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.ImageTransport](ctx, mc, image, whatsmeow.MediaImage, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-		fileName := "image" + exmime.ExtensionFromMimetype(mimeType)
-		return data, mimeType, fileName, nil
-	})
+	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.ImageTransport](ctx, mc, image, whatsmeow.MediaImage, "image", nil)
 	addImageMetadata(converted, metadata)
 	return
 }
@@ -319,10 +345,7 @@ func addImageMetadata(converted *bridgev2.ConvertedMessagePart, metadata *waMedi
 }
 
 func (mc *MessageConverter) convertWhatsAppSticker(ctx context.Context, sticker *waConsumerApplication.ConsumerApplication_StickerMessage) (converted, caption *bridgev2.ConvertedMessagePart, err error) {
-	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.StickerTransport](ctx, mc, sticker, whatsmeow.MediaImage, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-		fileName := "sticker" + exmime.ExtensionFromMimetype(mimeType)
-		return data, mimeType, fileName, nil
-	})
+	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.StickerTransport](ctx, mc, sticker, whatsmeow.MediaImage, "sticker", nil)
 	addStickerMetadata(converted, metadata)
 	return
 }
@@ -338,16 +361,24 @@ func addStickerMetadata(converted *bridgev2.ConvertedMessagePart, metadata *waMe
 	if metadata.GetReceiverFetchID() == "" || converted.Content.Info.Height == 0 {
 		converted.Content.Info.Height = int(metadata.GetHeight())
 	}
+	fixStickerDimensions(converted.Content.Info)
+}
+
+func fixStickerDimensions(info *event.FileInfo) {
+	if info.Width <= 0 || info.Height <= 0 || info.Width == info.Height {
+		info.Width = stickerSize
+		info.Height = stickerSize
+	} else if info.Width > info.Height {
+		info.Height = max(1, info.Height*stickerSize/info.Width)
+		info.Width = stickerSize
+	} else {
+		info.Width = max(1, info.Width*stickerSize/info.Height)
+		info.Height = stickerSize
+	}
 }
 
 func (mc *MessageConverter) convertWhatsAppDocument(ctx context.Context, document *waConsumerApplication.ConsumerApplication_DocumentMessage) (converted, caption *bridgev2.ConvertedMessagePart, err error) {
-	_, converted, caption, err = convertWhatsAppAttachment[*waMediaTransport.DocumentTransport](ctx, mc, document, whatsmeow.MediaDocument, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-		fileName := document.GetFileName()
-		if fileName == "" {
-			fileName = "file" + exmime.ExtensionFromMimetype(mimeType)
-		}
-		return data, mimeType, fileName, nil
-	})
+	_, converted, caption, err = convertWhatsAppAttachment[*waMediaTransport.DocumentTransport](ctx, mc, document, whatsmeow.MediaDocument, cmp.Or(document.GetFileName(), "file"), nil)
 	if converted != nil {
 		converted.Content.MsgType = event.MsgFile
 	}
@@ -357,10 +388,13 @@ func (mc *MessageConverter) convertWhatsAppDocument(ctx context.Context, documen
 func (mc *MessageConverter) convertWhatsAppAudio(ctx context.Context, audio *waConsumerApplication.ConsumerApplication_AudioMessage) (converted, caption *bridgev2.ConvertedMessagePart, err error) {
 	// Treat all audio messages as voice messages, official clients don't set the flag for some reason
 	isVoiceMessage := true // audio.GetPTT()
-	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.AudioTransport](ctx, mc, audio, whatsmeow.MediaAudio, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-		fileName := "audio" + exmime.ExtensionFromMimetype(mimeType)
+	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.AudioTransport](ctx, mc, audio, whatsmeow.MediaAudio, "audio", func(ctx context.Context, data []byte, mimeType, fileName string) ([]byte, string, string, error) {
 		if isVoiceMessage && !strings.HasPrefix(mimeType, "audio/ogg") {
-			data, err = ffmpeg.ConvertBytes(ctx, data, ".ogg", []string{}, []string{"-c:a", "libopus"}, mimeType)
+			demuxer := ffmpeg.DemuxerFromMime(mimeType)
+			if demuxer == "" {
+				return data, mimeType, fileName, fmt.Errorf("%w: no demuxer found for mimetype %s", bridgev2.ErrMediaConvertFailed, mimeType)
+			}
+			data, err = ffmpeg.ConvertBytes(ctx, data, ".ogg", []string{"-f", demuxer}, []string{"-c:a", "libopus"}, mimeType)
 			if err != nil {
 				return data, mimeType, fileName, fmt.Errorf("%w audio to ogg/opus: %w", bridgev2.ErrMediaConvertFailed, err)
 			}
@@ -384,10 +418,7 @@ func (mc *MessageConverter) convertWhatsAppAudio(ctx context.Context, audio *waC
 }
 
 func (mc *MessageConverter) convertWhatsAppVideo(ctx context.Context, video *waConsumerApplication.ConsumerApplication_VideoMessage) (converted, caption *bridgev2.ConvertedMessagePart, err error) {
-	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.VideoTransport](ctx, mc, video, whatsmeow.MediaVideo, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-		fileName := "video" + exmime.ExtensionFromMimetype(mimeType)
-		return data, mimeType, fileName, nil
-	})
+	metadata, converted, caption, err := convertWhatsAppAttachment[*waMediaTransport.VideoTransport](ctx, mc, video, whatsmeow.MediaVideo, "video", nil)
 	addVideoMetadata(converted, metadata)
 	return
 }
@@ -421,6 +452,13 @@ func (mc *MessageConverter) convertWhatsAppMedia(ctx context.Context, rawContent
 	case *waConsumerApplication.ConsumerApplication_Content_StickerMessage:
 		return mc.convertWhatsAppSticker(ctx, content.StickerMessage)
 	case *waConsumerApplication.ConsumerApplication_Content_ViewOnceMessage:
+		if mc.DisableViewOnce {
+			mediaType := "photo"
+			if content.ViewOnceMessage.GetVideoMessage() != nil {
+				mediaType = "video"
+			}
+			return mc.makeViewOnceError(ctx, mediaType, "viewed"), nil, nil
+		}
 		switch realContent := content.ViewOnceMessage.GetViewOnceContent().(type) {
 		case *waConsumerApplication.ConsumerApplication_ViewOnceMessage_ImageMessage:
 			return mc.convertWhatsAppImage(ctx, realContent.ImageMessage)
@@ -590,9 +628,7 @@ func (mc *MessageConverter) waExternalLinkShareToMatrix(ctx context.Context, con
 		if transport.GetIntegral().GetDirectPath() == "" {
 			continue
 		}
-		converted, err := mc.reuploadWhatsAppAttachment(ctx, transport, whatsmeow.MediaImage, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-			return data, mimeType, "preview" + exmime.ExtensionFromMimetype(mimeType), nil
-		})
+		converted, err := mc.reuploadWhatsAppAttachment(ctx, transport, whatsmeow.MediaImage, "xma", "preview", nil)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to reupload external link preview image")
 			continue
@@ -618,7 +654,9 @@ func (mc *MessageConverter) waExtendedContentMessageToMatrix(ctx context.Context
 		if err != nil {
 			continue
 		}
-		nativeURL = parsedURL.String()
+		if (parsedURL.Scheme == "https" || parsedURL.Scheme == "http") && parsedURL.Host != "" {
+			nativeURL = parsedURL.String()
+		}
 		if parsedURL.Scheme == "messenger" && parsedURL.Host == "location_share" {
 			return mc.waLocationMessageToMatrix(ctx, content, parsedURL)
 		}
@@ -651,7 +689,7 @@ func (mc *MessageConverter) waExtendedContentMessageToMatrix(ctx context.Context
 			if nativeURL != "" {
 				part.Content.FormattedBody = fmt.Sprintf(
 					`<blockquote>Reply to <a href="%s">Facebook story</a>:</blockquote><p>%s</p>`,
-					nativeURL,
+					html.EscapeString(nativeURL),
 					part.Content.FormattedBody,
 				)
 			} else {
@@ -693,10 +731,7 @@ func (mc *MessageConverter) waRavenMessageToMatrix(ctx context.Context, message 
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode raven image message: %w", err)
 		}
-		converted, err := mc.reuploadWhatsAppAttachment(ctx, img.GetIntegral().GetTransport(), whatsmeow.MediaImage, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-			fileName := "image" + exmime.ExtensionFromMimetype(mimeType)
-			return data, mimeType, fileName, nil
-		})
+		converted, err := mc.reuploadWhatsAppAttachment(ctx, img.GetIntegral().GetTransport(), whatsmeow.MediaImage, "image", "image", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -707,10 +742,7 @@ func (mc *MessageConverter) waRavenMessageToMatrix(ctx context.Context, message 
 		if err != nil {
 			return nil, fmt.Errorf("failed to decode raven video message: %w", err)
 		}
-		converted, err := mc.reuploadWhatsAppAttachment(ctx, video.GetIntegral().GetTransport(), whatsmeow.MediaVideo, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-			fileName := "video" + exmime.ExtensionFromMimetype(mimeType)
-			return data, mimeType, fileName, nil
-		})
+		converted, err := mc.reuploadWhatsAppAttachment(ctx, video.GetIntegral().GetTransport(), whatsmeow.MediaVideo, "video", "video", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -734,10 +766,7 @@ func (mc *MessageConverter) waArmadilloGalleryToMatrix(ctx context.Context, mess
 	}
 	parts := make([]*bridgev2.ConvertedMessagePart, len(images))
 	for i, img := range images {
-		converted, err := mc.reuploadWhatsAppAttachment(ctx, img.GetIntegral().GetTransport(), whatsmeow.MediaImage, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-			fileName := "image" + exmime.ExtensionFromMimetype(mimeType)
-			return data, mimeType, fileName, nil
-		})
+		converted, err := mc.reuploadWhatsAppAttachment(ctx, img.GetIntegral().GetTransport(), whatsmeow.MediaImage, "image", "image", nil)
 		if err != nil {
 			parts[i] = wrapError("Failed to transfer media", err)
 		} else {
@@ -779,6 +808,18 @@ func (mc *MessageConverter) waArmadilloToMatrix(ctx context.Context, rawContent 
 		parts = append(parts, part)
 	case *waArmadilloApplication.Armadillo_Content_ImageGalleryMessage_:
 		return mc.waArmadilloGalleryToMatrix(ctx, content.ImageGalleryMessage), nil
+	case *waArmadilloApplication.Armadillo_Content_ScreenshotAction_:
+		body := "Took a screenshot"
+		if content.ScreenshotAction.GetScreenshotType() == waArmadilloApplication.Armadillo_Content_ScreenshotAction_SCREEN_RECORDING {
+			body = "Recorded the screen"
+		}
+		parts = append(parts, &bridgev2.ConvertedMessagePart{
+			Type: event.EventMessage,
+			Content: &event.MessageEventContent{
+				MsgType: event.MsgNotice,
+				Body:    body,
+			},
+		})
 	default:
 		zerolog.Ctx(ctx).Warn().Type("content_type", content).Msg("Unrecognized armadillo content type")
 		parts = append(parts, &bridgev2.ConvertedMessagePart{
@@ -814,9 +855,8 @@ func (mc *MessageConverter) WhatsAppToMatrix(
 			Timer: time.Duration(disappear.GetEphemeralExpiration()) * time.Second,
 		}
 		switch disappear.GetEphemeralityType() {
-		case waMsgApplication.MessageApplication_EphemeralSetting_SEEN_BASED_WITH_TIMER:
-			cm.Disappear.Type = event.DisappearingTypeAfterRead
-		case waMsgApplication.MessageApplication_EphemeralSetting_SEND_BASED_WITH_TIMER,
+		case waMsgApplication.MessageApplication_EphemeralSetting_SEEN_BASED_WITH_TIMER,
+			waMsgApplication.MessageApplication_EphemeralSetting_SEND_BASED_WITH_TIMER,
 			waMsgApplication.MessageApplication_EphemeralSetting_UNKNOWN:
 			cm.Disappear.Type = event.DisappearingTypeAfterSend
 		case waMsgApplication.MessageApplication_EphemeralSetting_SEEN_ONCE:
@@ -827,7 +867,8 @@ func (mc *MessageConverter) WhatsAppToMatrix(
 			cm.Disappear.Type = event.DisappearingTypeNone
 		}
 		meta := portal.Metadata.(*metaid.PortalMetadata)
-		if evt.Message != nil && cm.Disappear != portal.Disappear && disappear.EphemeralSettingTimestamp != nil && *disappear.EphemeralSettingTimestamp > meta.EphemeralSettingTimestamp {
+		isBackfill, _ := ctx.Value(mediadl.ContextKeyBackfill).(bool)
+		if !isBackfill && evt.Message != nil && cm.Disappear != portal.Disappear && disappear.EphemeralSettingTimestamp != nil && *disappear.EphemeralSettingTimestamp > meta.EphemeralSettingTimestamp {
 			meta.EphemeralSettingTimestamp = *disappear.EphemeralSettingTimestamp
 			portal.UpdateDisappearingSetting(ctx, cm.Disappear, bridgev2.UpdateDisappearingSettingOpts{
 				Sender:     intent,
@@ -858,7 +899,11 @@ func (mc *MessageConverter) WhatsAppToMatrix(
 			meta := portal.Metadata.(*metaid.PortalMetadata)
 			dontBridge := cm.Disappear == portal.Disappear
 			if disappear.EphemeralSettingTimestamp == nil || disappear.GetEphemeralSettingTimestamp() > meta.EphemeralSettingTimestamp {
-				meta.EphemeralSettingTimestamp = disappear.GetEphemeralSettingTimestamp()
+				if disappear.EphemeralSettingTimestamp != nil {
+					meta.EphemeralSettingTimestamp = disappear.GetEphemeralSettingTimestamp()
+				} else {
+					meta.EphemeralSettingTimestamp = max(meta.EphemeralSettingTimestamp, evt.Info.Timestamp.UnixMilli())
+				}
 				portal.UpdateDisappearingSetting(ctx, cm.Disappear, bridgev2.UpdateDisappearingSettingOpts{
 					Sender:    intent,
 					Timestamp: evt.Info.Timestamp,

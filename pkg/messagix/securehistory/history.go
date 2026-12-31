@@ -11,9 +11,17 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/rs/zerolog"
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
+)
+
+var (
+	ErrArchiveDeleted        = errors.New("archive is no longer available")
+	ErrArchiveThreadNotFound = errors.New("archive thread was not found")
+	ErrArchiveRangeRejected  = errors.New("archive server rejected the range request")
+	ErrArchiveBackupMismatch = errors.New("archive response belongs to a different backup")
 )
 
 type EpochRef struct {
@@ -235,14 +243,13 @@ func (c *Client) FetchMessages(ctx context.Context, device *Device, threadID str
 	}
 	result := response.Backup.Mailbox.Ranges[0]
 	if result.DeleteMailbox {
-		return nil, errors.New("archive is no longer available")
+		return nil, ErrArchiveDeleted
+	} else if result.ThreadMissing {
+		return nil, ErrArchiveThreadNotFound
 	} else if result.Exception != nil {
-		if result.ThreadMissing {
-			return nil, errors.New("archive thread was not found")
-		}
-		return nil, errors.New("archive server rejected the range request")
+		return nil, fmt.Errorf("%w: %s", ErrArchiveRangeRejected, *result.Exception)
 	} else if result.BackupID != "" && result.BackupID != device.BackupID {
-		return nil, errors.New("archive response belongs to a different backup")
+		return nil, ErrArchiveBackupMismatch
 	} else if result.Range == nil || result.Range.HasMoreBefore == nil || result.Range.HasMoreAfter == nil {
 		return nil, errors.New("missing Messenger archive pagination")
 	}
@@ -292,7 +299,7 @@ func (p *ArchiveProtobuf) decrypt(device *Device, threadID string) (*DecryptedPr
 	return &DecryptedProtobuf{Message: message, TimestampMS: p.TimestampMS}, supplementalKey, nil
 }
 
-func (r *MessageRange) Decrypt(device *Device, threadID string, selfUserID int64, isGroup bool) ([]*DecryptedMessage, error) {
+func (r *MessageRange) Decrypt(ctx context.Context, device *Device, threadID string, selfUserID int64, isGroup bool) []*DecryptedMessage {
 	keys := make(map[string]*MinosKeyEntry, len(r.MinosKeys))
 	for _, key := range r.MinosKeys {
 		if key != nil {
@@ -364,19 +371,20 @@ func (r *MessageRange) Decrypt(device *Device, threadID string, selfUserID int64
 	}
 	messages := make([]*DecryptedMessage, 0, len(r.Messages))
 	for _, archived := range r.Messages {
-		if archived != nil && archived.Protobufs != nil && slices.Contains(archived.Protobufs.Tags, "EB_VISIBILITY_METADATA") {
+		if archived == nil || (archived.Protobufs != nil && slices.Contains(archived.Protobufs.Tags, "EB_VISIBILITY_METADATA")) {
 			continue
 		}
-		message, err := archived.decrypt(device, threadID, decryptMinos)
+		message, err := archived.decrypt(ctx, device, threadID, decryptMinos)
 		if err != nil {
-			return nil, err
+			zerolog.Ctx(ctx).Warn().Err(err).Str("message_id", archived.ID).Msg("Failed to decrypt Messenger archive message")
+			continue
 		}
 		messages = append(messages, message)
 	}
-	return messages, nil
+	return messages
 }
 
-func (m *ArchiveMessage) decrypt(device *Device, threadID string, decryptMinos func(*MinosProtobuf, string) (*DecryptedProtobuf, error)) (*DecryptedMessage, error) {
+func (m *ArchiveMessage) decrypt(ctx context.Context, device *Device, threadID string, decryptMinos func(*MinosProtobuf, string) (*DecryptedProtobuf, error)) (*DecryptedMessage, error) {
 	if m == nil || device == nil || m.ID == "" || (m.Protobufs == nil && m.Echo == nil) {
 		return nil, errors.New("missing or unsupported Messenger archive message")
 	}
@@ -408,23 +416,27 @@ func (m *ArchiveMessage) decrypt(device *Device, threadID string, decryptMinos f
 	}
 	for _, supplemental := range m.Protobufs.Supplementals {
 		if supplemental == nil {
-			return nil, errors.New("missing Messenger archive supplemental")
+			continue
 		}
 		message, key, err := supplemental.decrypt(device, threadID)
+		if err == nil && key == "" {
+			err = errors.New("missing Messenger archive supplemental key")
+		}
 		if err != nil {
-			return nil, err
-		} else if key == "" {
-			return nil, errors.New("missing Messenger archive supplemental key")
+			zerolog.Ctx(ctx).Warn().Err(err).Str("message_id", m.ID).Msg("Failed to decrypt Messenger archive supplemental")
+			continue
 		}
 		result.Supplementals[key] = message
 	}
 	for _, supplemental := range m.Protobufs.MinosSupplementals {
 		if supplemental == nil || supplemental.SupplementalKey == "" || supplemental.SupplementalID == "" {
-			return nil, errors.New("missing Messenger Minos supplemental metadata")
+			zerolog.Ctx(ctx).Warn().Str("message_id", m.ID).Msg("Missing Messenger Minos supplemental metadata")
+			continue
 		}
 		message, err := decryptMinos(supplemental, supplemental.SupplementalID)
 		if err != nil {
-			return nil, err
+			zerolog.Ctx(ctx).Warn().Err(err).Str("message_id", m.ID).Msg("Failed to decrypt Messenger Minos supplemental")
+			continue
 		}
 		result.Supplementals[supplemental.SupplementalKey] = message
 	}

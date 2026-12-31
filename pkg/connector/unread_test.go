@@ -69,14 +69,11 @@ func TestMarkedUnreadIsHandled(t *testing.T) {
 
 func TestOnlyPlainChatsDeclareMarkAsUnread(t *testing.T) {
 	for name, caps := range map[string]*event.RoomFeatures{
-		"dm":                   metaCaps,
-		"dm with polls":        metaCapsPolls,
-		"group":                metaCapsGroup,
-		"group with polls":     metaCapsGroupPolls,
-		"community":            metaCapsWithThreads,
-		"community with polls": metaCapsWithThreadsPolls,
-		"encrypted dm":         metaCapsWithE2E,
-		"encrypted group":      metaCapsWithE2EGroup,
+		"dm":              metaCaps,
+		"group":           metaCapsGroup,
+		"community":       metaCapsWithThreads,
+		"encrypted dm":    metaCapsWithE2E,
+		"encrypted group": metaCapsWithE2EGroup,
 	} {
 		encrypted := caps == metaCapsWithE2E || caps == metaCapsWithE2EGroup
 		if caps.MarkAsUnread == encrypted {

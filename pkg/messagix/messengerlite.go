@@ -1,17 +1,24 @@
 package messagix
 
 import (
+	"cmp"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 	"maunium.net/go/mautrix/bridgev2"
+
+	"go.mau.fi/util/shape"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/bloks"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
@@ -30,6 +37,8 @@ type MessengerLiteMethods struct {
 	deviceID       uuid.UUID
 	familyDeviceID uuid.UUID
 	machineID      string
+	attestationKey *ecdsa.PrivateKey
+	usdid          string
 	nativeSession  *types.NativeSession
 }
 
@@ -47,6 +56,36 @@ func (m *MessengerLiteMethods) SetNativeSession(session *types.NativeSession) {
 	m.nativeSession = session
 	m.deviceID = session.DeviceID
 	m.familyDeviceID = session.FamilyDeviceID
+}
+
+func (m *MessengerLiteMethods) SetLoginDevice(device *types.MessengerLoginDevice) {
+	if m == nil || device == nil || device.DeviceID == uuid.Nil || device.FamilyDeviceID == uuid.Nil {
+		return
+	}
+	m.deviceID = device.DeviceID
+	m.familyDeviceID = device.FamilyDeviceID
+	m.machineID = device.MachineID
+	m.usdid = device.USDID
+	if der, err := base64.StdEncoding.DecodeString(device.AttestationKey); err == nil {
+		if key, err := x509.ParseECPrivateKey(der); err == nil && key.Curve == elliptic.P256() {
+			m.attestationKey = key
+		}
+	}
+}
+
+func (m *MessengerLiteMethods) GetLoginDevice() types.MessengerLoginDevice {
+	device := types.MessengerLoginDevice{
+		DeviceID:       m.deviceID,
+		FamilyDeviceID: m.familyDeviceID,
+		MachineID:      m.machineID,
+		USDID:          m.usdid,
+	}
+	if m.attestationKey != nil {
+		if der, err := x509.MarshalECPrivateKey(m.attestationKey); err == nil {
+			device.AttestationKey = base64.StdEncoding.EncodeToString(der)
+		}
+	}
+	return device
 }
 
 func (fb *MessengerLiteMethods) GetSuggestedDeviceID() uuid.UUID {
@@ -76,8 +115,11 @@ func (fb *MessengerLiteMethods) getBrowserConfig() *bloks.BrowserConfig {
 			}
 			return encryptedPW, nil
 		},
-		MakeBloksRequest: fb.client.http.MakeBloksRequest,
-		FetchAsset:       fb.fetchAsset,
+		MakeBloksRequest: func(ctx context.Context, doc *bloks.BloksDoc, appID string, inner bloks.BloksParamsInner, deviceID, familyDeviceID string) (*bloks.BloksBundle, error) {
+			return fb.client.http.MakeBloksRequest(ctx, doc, appID, inner, deviceID, familyDeviceID, fb.machineID)
+		},
+		FetchAsset:     fb.fetchAsset,
+		AttestationKey: fb.attestationKey,
 	}
 }
 
@@ -135,9 +177,14 @@ func (c *Client) FetchLightspeedKey(ctx context.Context) (*LightspeedKeyResponse
 	}
 	params := map[string]any{
 		"access_token": app.AccessToken,
-		"device_id":    strings.ToUpper(c.MessengerLite.deviceID.String()),
+		"device_id":    bloks.FormatDeviceID(c.Platform, c.MessengerLite.deviceID),
 		"machine_id":   c.MessengerLite.machineID,
 		"version":      "3",
+	}
+	if c.Platform == types.MessengerLiteAndroid {
+		delete(params, "machine_id")
+		params["flow"] = "CONTROLLER_INITIALIZATION"
+		params["version"] = "2"
 	}
 
 	query := url.Values{}
@@ -248,17 +295,27 @@ type SessionForAppResponse struct {
 	ErrorSubcode int    `json:"error_subcode"`
 	ErrorMsg     string `json:"error_msg"`
 	// ...while the graph API uses the usual graph error object
-	Error *struct {
-		Message string `json:"message"`
-		Type    string `json:"type"`
-		Code    int    `json:"code"`
-		Subcode int    `json:"error_subcode"`
-	} `json:"error"`
+	Error *SessionForAppError `json:"error"`
+}
+
+type SessionForAppError struct {
+	Message        string          `json:"message"`
+	Type           string          `json:"type"`
+	Code           int             `json:"code"`
+	Subcode        int             `json:"error_subcode"`
+	ErrorUserTitle string          `json:"error_user_title"`
+	ErrorUserMsg   string          `json:"error_user_msg"`
+	ErrorData      json.RawMessage `json:"error_data"`
+	FBTraceID      string          `json:"fbtrace_id"`
 }
 
 func (resp *SessionForAppResponse) Err() error {
 	if resp.Error != nil {
-		return fmt.Errorf("session-for-app error %d/%d: %s", resp.Error.Code, resp.Error.Subcode, resp.Error.Message)
+		err := fmt.Errorf("session-for-app error %d/%d: %s", resp.Error.Code, resp.Error.Subcode, resp.Error.Message)
+		if resp.Error.Code == 405 {
+			return fmt.Errorf("%w: %w", httpclient.ErrCheckpointRequired, err)
+		}
+		return err
 	} else if resp.ErrorCode != 0 {
 		return fmt.Errorf("session-for-app error %d/%d: %s", resp.ErrorCode, resp.ErrorSubcode, resp.ErrorMsg)
 	}
@@ -333,6 +390,36 @@ func (m *MessengerLiteMethods) GetSessionForApp(ctx context.Context, accessToken
 	return &response, nil
 }
 
+func (m *MessengerLiteMethods) Logout(ctx context.Context) error {
+	session := m.GetNativeSession()
+	if session == nil || session.AccessToken == "" {
+		return nil
+	}
+	app, err := m.client.getMessengerLiteApp()
+	if err != nil {
+		return err
+	}
+	analyticsTags, err := httpclient.MakeRequestAnalyticsHeader(app.AppID)
+	if err != nil {
+		return err
+	}
+	params := url.Values{
+		"format":                   {"json"},
+		"device_id":                {session.DeviceID.String()},
+		"retain_for_dbl":           {"false"},
+		"fb_api_req_friendly_name": {"logout"},
+	}
+	headers := http.Header{}
+	headers.Set("accept", "*/*")
+	headers.Set("authorization", "OAuth "+session.AccessToken)
+	headers.Set("user-agent", app.UserAgent)
+	headers.Set("x-fb-appid", app.AppID)
+	headers.Set("x-fb-friendly-name", "logout")
+	headers.Set("x-fb-request-analytics-tags", analyticsTags)
+	_, _, err = m.client.http.MakeRequestOnce(ctx, m.client.GetEndpoint("expire_session"), http.MethodPost, headers, []byte(params.Encode()), types.FORM)
+	return err
+}
+
 func (m *MessengerLiteMethods) ExchangeTransientToken(ctx context.Context, accessToken string) (*cookies.Cookies, error) {
 	resp, err := m.GetSessionForApp(ctx, accessToken, SessionForAppOptions{})
 	if err != nil {
@@ -342,7 +429,16 @@ func (m *MessengerLiteMethods) ExchangeTransientToken(ctx context.Context, acces
 	if !newCookies.IsLoggedIn() {
 		return nil, fmt.Errorf("session-for-app response is missing cookies: %v", newCookies.GetMissingCookieNames())
 	}
-	if m.client.Platform == types.MessengerLiteAndroid {
+	m.machineID = cmp.Or(resp.MachineID, m.machineID)
+	if m.client.Platform == types.MessengerLiteIOS && resp.AccessToken != "" {
+		m.SetNativeSession(&types.NativeSession{
+			AccessToken:    resp.AccessToken,
+			AppID:          useragent.MessengerLiteIOSAppID,
+			DeviceID:       m.deviceID,
+			FamilyDeviceID: m.familyDeviceID,
+			MachineID:      m.machineID,
+		})
+	} else if m.client.Platform == types.MessengerLiteAndroid {
 		uid, err := resp.UID.Int64()
 		if err != nil || uid <= 0 || uid != newCookies.GetUserID() {
 			return nil, fmt.Errorf("session-for-app response account does not match cookies")
@@ -354,6 +450,7 @@ func (m *MessengerLiteMethods) ExchangeTransientToken(ctx context.Context, acces
 			AppID:          useragent.MessengerLiteAndroidAppID,
 			DeviceID:       m.deviceID,
 			FamilyDeviceID: m.familyDeviceID,
+			MachineID:      m.machineID,
 		})
 	}
 	return newCookies, nil
@@ -369,11 +466,29 @@ func (m *MessengerLiteMethods) SetMachineID(machineID string) {
 	m.machineID = machineID
 }
 
+const messengerLiteAutomaticStepLimit = 16
+
 func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[string]string) (*bridgev2.LoginStep, *cookies.Cookies, error) {
 	if m.browser == nil {
+		if m.attestationKey == nil {
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				return nil, nil, fmt.Errorf("generate attestation key: %w", err)
+			}
+			m.attestationKey = key
+		}
+		if m.usdid == "" {
+			m.usdid = strings.ToUpper(uuid.New().String())
+		}
+		m.client.http.USDID = m.usdid
 		b, err := bloks.NewBrowser(m.getBrowserConfig())
 		if err != nil {
 			return nil, nil, fmt.Errorf("construct browser: %w", err)
+		}
+		if m.deviceID != uuid.Nil && m.familyDeviceID != uuid.Nil {
+			b.Bridge.DeviceID = bloks.FormatDeviceID(m.client.Platform, m.deviceID)
+			b.Bridge.FamilyDeviceID = bloks.FormatDeviceID(m.client.Platform, m.familyDeviceID)
+			b.Bridge.MachineID = m.machineID
 		}
 		m.browser = b
 
@@ -383,7 +498,12 @@ func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[s
 		m.machineID = m.browser.Bridge.MachineID
 	}
 
-	for m.browser.State != bloks.StateSuccess {
+	for automaticSteps := 0; m.browser.State != bloks.StateSuccess; automaticSteps++ {
+		if automaticSteps >= messengerLiteAutomaticStepLimit {
+			return nil, nil, errors.New("messenger lite login exceeded automatic step limit")
+		} else if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		step, err := m.browser.DoLoginStep(ctx, userInput)
 		if err != nil {
 			return nil, nil, err
@@ -410,6 +530,7 @@ func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[s
 		if loginRespPayload.AccessToken == "" {
 			return nil, nil, loginerrors.MissingCookies.AppendMessage(". Meta returned incomplete credentials after login. If you don't have MFA enabled, please turn it on for your Facebook account. Otherwise, it may help to try again, log in from the official app/website first, or change the MFA settings for your Facebook account")
 		}
+		m.machineID = cmp.Or(loginRespPayload.MachineID, m.machineID)
 		m.client.Logger.Debug().
 			Str("credential_type", loginRespPayload.CredentialType).
 			Msg("Exchanging login access token for session cookies")
@@ -418,14 +539,25 @@ func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[s
 			m.client.Logger.Warn().Err(err).
 				Str("credential_type", loginRespPayload.CredentialType).
 				Msg("Failed to exchange access token for session cookies")
-			return nil, nil, loginerrors.TokenExchange
+			switch {
+			case errors.Is(err, httpclient.ErrCheckpointRequired):
+				return nil, nil, loginerrors.Checkpoint
+			case errors.Is(err, httpclient.ErrTokenInvalidated):
+				return nil, nil, loginerrors.TokenInvalidated
+			case errors.Is(err, httpclient.ErrRateLimited):
+				return nil, nil, loginerrors.RateLimited
+			case httpclient.IsClientHTTPError(err):
+				return nil, nil, loginerrors.ClientHTTPFailed.WithInternalError(err)
+			default:
+				return nil, nil, loginerrors.TokenExchange
+			}
 		}
 		if loginRespPayload.UID != 0 && newCookies.GetUserID() != loginRespPayload.UID {
 			return nil, nil, loginerrors.TokenExchange
 		}
 		m.client.Logger.Debug().
 			Str("credential_type", loginRespPayload.CredentialType).
-			Any("cookie_names", slices.Collect(maps.Keys(newCookies.GetAll()))).
+			Strs("cookie_names", shape.Keys(newCookies.GetAll())).
 			Msg("Exchanged access token for session cookies")
 		return nil, newCookies, nil
 	}
@@ -434,12 +566,18 @@ func (m *MessengerLiteMethods) DoLoginSteps(ctx context.Context, userInput map[s
 	if newCookies.GetUserID() <= 0 || (loginRespPayload.UID != 0 && loginRespPayload.UID != newCookies.GetUserID()) {
 		return nil, nil, loginerrors.TokenExchange
 	}
-	if m.client.Platform == types.MessengerLiteAndroid && loginRespPayload.AccessToken != "" {
+	m.machineID = cmp.Or(loginRespPayload.MachineID, m.machineID)
+	if m.client.Platform.IsMessengerLite() && loginRespPayload.AccessToken != "" {
+		app, err := m.client.getMessengerLiteApp()
+		if err != nil {
+			return nil, nil, err
+		}
 		m.SetNativeSession(&types.NativeSession{
 			AccessToken:    loginRespPayload.AccessToken,
-			AppID:          useragent.MessengerLiteAndroidAppID,
+			AppID:          app.AppID,
 			DeviceID:       m.deviceID,
 			FamilyDeviceID: m.familyDeviceID,
+			MachineID:      m.machineID,
 		})
 	}
 	return nil, newCookies, nil

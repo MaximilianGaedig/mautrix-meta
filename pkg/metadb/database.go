@@ -112,6 +112,103 @@ func (db *MetaDB) PutInstagramLoginDevice(ctx context.Context, userID id.UserID,
 	return err
 }
 
+func (db *MetaDB) GetInstagramWebDevice(ctx context.Context, userID id.UserID) (*types.InstagramWebDevice, error) {
+	device := &types.InstagramWebDevice{}
+	err := db.QueryRow(ctx, `
+		SELECT machine_id, device_id, datr FROM meta_instagram_web_device WHERE bridge_id = $1 AND user_mxid = $2
+	`, db.BridgeID, userID).Scan(&device.MachineID, &device.DeviceID, &device.Datr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return device, nil
+}
+
+func (db *MetaDB) PutInstagramWebDevice(ctx context.Context, userID id.UserID, device types.InstagramWebDevice) error {
+	_, err := db.Exec(ctx, `
+		INSERT INTO meta_instagram_web_device (bridge_id, user_mxid, machine_id, device_id, datr)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (bridge_id, user_mxid) DO UPDATE SET
+			machine_id = excluded.machine_id,
+			device_id = excluded.device_id,
+			datr = CASE WHEN excluded.datr <> '' THEN excluded.datr ELSE meta_instagram_web_device.datr END
+	`, db.BridgeID, userID, device.MachineID, device.DeviceID, device.Datr)
+	return err
+}
+
+func (db *MetaDB) GetInstagramVettedDeviceNonces(ctx context.Context, userID id.UserID) (map[string]types.InstagramVettedDeviceNonces, error) {
+	rows, err := db.Query(ctx, `
+		SELECT ig_user_id, first_factor_nonce, second_factor_nonce, timestamp
+		FROM meta_instagram_vetted_device_nonce WHERE bridge_id = $1 AND user_mxid = $2
+	`, db.BridgeID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	nonces := make(map[string]types.InstagramVettedDeviceNonces)
+	for rows.Next() {
+		var igUserID string
+		var nonce types.InstagramVettedDeviceNonces
+		if err = rows.Scan(&igUserID, &nonce.FirstFactorNonce, &nonce.SecondFactorNonce, &nonce.Timestamp); err != nil {
+			return nil, err
+		}
+		nonces[igUserID] = nonce
+	}
+	return nonces, rows.Err()
+}
+
+func (db *MetaDB) PutInstagramVettedDeviceNonces(ctx context.Context, userID id.UserID, igUserID string, nonce types.InstagramVettedDeviceNonces) error {
+	_, err := db.Exec(ctx, `
+		INSERT INTO meta_instagram_vetted_device_nonce (bridge_id, user_mxid, ig_user_id, first_factor_nonce, second_factor_nonce, timestamp)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (bridge_id, user_mxid, ig_user_id) DO UPDATE SET
+			first_factor_nonce = excluded.first_factor_nonce,
+			second_factor_nonce = excluded.second_factor_nonce,
+			timestamp = excluded.timestamp
+	`, db.BridgeID, userID, igUserID, nonce.FirstFactorNonce, nonce.SecondFactorNonce, nonce.Timestamp)
+	return err
+}
+
+func (db *MetaDB) DeleteInstagramVettedDeviceNonces(ctx context.Context, userID id.UserID, igUserID string) error {
+	_, err := db.Exec(ctx, `
+		DELETE FROM meta_instagram_vetted_device_nonce WHERE bridge_id = $1 AND user_mxid = $2 AND ig_user_id = $3
+	`, db.BridgeID, userID, igUserID)
+	return err
+}
+
+func (db *MetaDB) GetMessengerLoginDevice(ctx context.Context, userID id.UserID, appID string) (*types.MessengerLoginDevice, error) {
+	device := &types.MessengerLoginDevice{}
+	err := db.QueryRow(ctx, `
+		SELECT device_id, family_device_id, machine_id, attestation_key, usdid
+		FROM meta_messenger_login_device
+		WHERE bridge_id = $1 AND user_mxid = $2 AND app_id = $3
+	`, db.BridgeID, userID, appID).Scan(&device.DeviceID, &device.FamilyDeviceID, &device.MachineID, &device.AttestationKey, &device.USDID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return device, nil
+}
+
+func (db *MetaDB) PutMessengerLoginDevice(ctx context.Context, userID id.UserID, appID string, device types.MessengerLoginDevice) error {
+	_, err := db.Exec(ctx, `
+		INSERT INTO meta_messenger_login_device (
+			bridge_id, user_mxid, app_id, device_id, family_device_id, machine_id, attestation_key, usdid
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (bridge_id, user_mxid, app_id) DO UPDATE SET
+			device_id = excluded.device_id,
+			family_device_id = excluded.family_device_id,
+			machine_id = excluded.machine_id,
+			attestation_key = excluded.attestation_key,
+			usdid = excluded.usdid
+	`, db.BridgeID, userID, appID, device.DeviceID, device.FamilyDeviceID, device.MachineID, device.AttestationKey, device.USDID)
+	return err
+}
+
 func (db *MetaDB) PutThread(ctx context.Context, parentKey, threadKey int64, messageID string) error {
 	_, err := db.Exec(ctx, `
 		INSERT INTO meta_thread (parent_key, thread_key, message_id)
@@ -191,11 +288,11 @@ func (db *MetaDB) PutThreadCutover(ctx context.Context, loginID networkid.UserLo
 	return err
 }
 
-func (db *MetaDB) GetOpenThreadKey(ctx context.Context, loginID networkid.UserLoginID, threadJID int64) (openThreadKey int64, err error) {
+func (db *MetaDB) GetOpenThreadKey(ctx context.Context, loginID networkid.UserLoginID, threadJID int64) (openThreadKey int64, showHistory bool, err error) {
 	err = db.QueryRow(ctx, `
-		SELECT open_thread_key FROM meta_thread_cutover
+		SELECT open_thread_key, show_open_message_history FROM meta_thread_cutover
 		WHERE bridge_id = $1 AND login_id = $2 AND thread_jid = $3
-	`, db.BridgeID, loginID, threadJID).Scan(&openThreadKey)
+	`, db.BridgeID, loginID, threadJID).Scan(&openThreadKey, &showHistory)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -221,6 +318,60 @@ func (db *MetaDB) PutIGSeqID(ctx context.Context, loginID networkid.UserLoginID,
 		ON CONFLICT (bridge_id, login_id) DO UPDATE SET seq_id = excluded.seq_id, timestamp = excluded.timestamp
 		WHERE meta_instagram_seq_id.seq_id <= excluded.seq_id
 	`, db.BridgeID, loginID, seqID, ts.UnixMilli())
+	return err
+}
+
+func (db *MetaDB) InitIGWebPush(ctx context.Context, loginID networkid.UserLoginID, ts time.Time, reset bool) error {
+	conflict := "DO NOTHING"
+	if reset {
+		conflict = "DO UPDATE SET last_received = excluded.last_received, stale = false"
+	}
+	_, err := db.Exec(ctx, `
+		INSERT INTO meta_instagram_web_push (bridge_id, login_id, last_received, stale)
+		VALUES ($1, $2, $3, false)
+		ON CONFLICT (bridge_id, login_id) `+conflict, db.BridgeID, loginID, ts.UnixMilli())
+	return err
+}
+
+func (db *MetaDB) PutIGWebPushReceived(ctx context.Context, loginID networkid.UserLoginID, ts time.Time) error {
+	_, err := db.Exec(ctx, `
+		INSERT INTO meta_instagram_web_push (bridge_id, login_id, last_received, stale)
+		VALUES ($1, $2, $3, false)
+		ON CONFLICT (bridge_id, login_id) DO UPDATE SET last_received = excluded.last_received, stale = false
+		WHERE meta_instagram_web_push.last_received < excluded.last_received
+	`, db.BridgeID, loginID, ts.UnixMilli())
+	return err
+}
+
+func (db *MetaDB) GetIGWebPush(ctx context.Context, loginID networkid.UserLoginID) (lastReceived time.Time, stale bool, err error) {
+	var ts int64
+	err = db.QueryRow(ctx, `
+		SELECT last_received, stale FROM meta_instagram_web_push WHERE bridge_id = $1 AND login_id = $2
+	`, db.BridgeID, loginID).Scan(&ts, &stale)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	} else if err != nil {
+		return
+	}
+	return time.UnixMilli(ts), stale, nil
+}
+
+func (db *MetaDB) SetIGWebPushStale(ctx context.Context, loginID networkid.UserLoginID, receivedBefore time.Time) (bool, error) {
+	res, err := db.Exec(ctx, `
+		UPDATE meta_instagram_web_push SET stale = true
+		WHERE bridge_id = $1 AND login_id = $2 AND last_received < $3 AND NOT stale
+	`, db.BridgeID, loginID, receivedBefore.UnixMilli())
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return affected > 0, err
+}
+
+func (db *MetaDB) DeleteIGWebPush(ctx context.Context, loginID networkid.UserLoginID) error {
+	_, err := db.Exec(ctx, `
+		DELETE FROM meta_instagram_web_push WHERE bridge_id = $1 AND login_id = $2
+	`, db.BridgeID, loginID)
 	return err
 }
 
@@ -287,7 +438,7 @@ func (db *MetaDB) GetFBIDForIGUser(ctx context.Context, igid string) (fbid int64
 	if errors.Is(err, sql.ErrNoRows) {
 		// return 0 if not cached
 		err = nil
-	} else {
+	} else if err == nil {
 		db.igUserMap.Set(igid, fbid)
 	}
 	return
@@ -311,6 +462,14 @@ func (db *MetaDB) GetIGChatForFBID(ctx context.Context, fbid int64, login networ
 	return
 }
 
+func (db *MetaDB) GetIGThreadForFBID(ctx context.Context, fbid int64, login networkid.UserLoginID) (igid string, err error) {
+	err = db.QueryRow(ctx, "SELECT igid FROM meta_instagram_thread_id WHERE fbid = $1 AND login = $2 AND bridge_id = $3", fbid, login, db.BridgeID).Scan(&igid)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
+}
+
 func (db *MetaDB) GetFBIDForIGThread(ctx context.Context, igid string, login networkid.UserLoginID) (fbid int64, err error) {
 	var ok bool
 	fbid, ok = db.igThreadMap.Get(keyWithLogin{igid, login})
@@ -321,7 +480,7 @@ func (db *MetaDB) GetFBIDForIGThread(ctx context.Context, igid string, login net
 	if errors.Is(err, sql.ErrNoRows) {
 		// return 0 if not cached
 		err = nil
-	} else {
+	} else if err == nil {
 		db.igThreadMap.Set(keyWithLogin{igid, login}, fbid)
 	}
 	return
@@ -337,7 +496,7 @@ func (db *MetaDB) GetFBIDForIGChat(ctx context.Context, igid string, login netwo
 	if errors.Is(err, sql.ErrNoRows) {
 		// return 0 if not cached
 		err = nil
-	} else {
+	} else if err == nil {
 		db.igChatMap.Set(keyWithLogin{igid, login}, fbid)
 	}
 	return
@@ -425,31 +584,6 @@ func (db *MetaDB) GetIGReactionTarget(ctx context.Context, portalKey networkid.P
 	err = db.QueryRow(ctx, getIGReactionQuery, db.BridgeID, portalKey.ID, portalKey.Receiver, reactionMsgID).Scan(&targetMsgID, &sender)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
-	}
-	return
-}
-
-// PutPoll remembers that the message shows the poll, unless another message already does. It
-// returns the ID of the message that shows the poll, which is the given one if it was saved now or
-// before.
-func (db *MetaDB) PutPoll(ctx context.Context, pollID, threadKey int64, messageID string) (string, error) {
-	var saved string
-	err := db.QueryRow(ctx, `
-		INSERT INTO meta_poll (bridge_id, poll_id, thread_key, message_id)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (bridge_id, poll_id) DO UPDATE SET poll_id = meta_poll.poll_id
-		RETURNING message_id
-	`, db.BridgeID, pollID, threadKey, messageID).Scan(&saved)
-	return saved, err
-}
-
-// GetPoll finds the message that shows a poll. It returns an empty ID if there is none.
-func (db *MetaDB) GetPoll(ctx context.Context, pollID int64) (threadKey int64, messageID string, err error) {
-	err = db.QueryRow(ctx, `
-		SELECT thread_key, message_id FROM meta_poll WHERE bridge_id = $1 AND poll_id = $2
-	`, db.BridgeID, pollID).Scan(&threadKey, &messageID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, "", nil
 	}
 	return
 }

@@ -39,14 +39,38 @@ import (
 )
 
 func (ic *IGClient) GetChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+	if ic.Client.HasNativeSession() {
+		meta, err := ic.ensureIGID(ctx, portal)
+		if err != nil {
+			return nil, err
+		}
+		thread, err := ic.Client.FetchNativeThread(ctx, meta.IGThreadID)
+		if err != nil {
+			return nil, err
+		}
+		return ic.wrapChatInfo(thread.ToSlide(ctx, ic.nativeViewer())), nil
+	}
 	info, err := ic.Client.GetThread(ctx, slidetypes.MakeGetThreadInfoRequest(strconv.FormatInt(metaid.ParseFBPortalID(portal.ID), 10)))
 	if err != nil {
 		return nil, err
+	} else if info.ThreadInfo.AsIGDirectThread == nil {
+		return nil, fmt.Errorf("no thread info received")
 	}
 	return ic.wrapChatInfo(info.ThreadInfo.AsIGDirectThread), nil
 }
 
 func (ic *IGClient) GetUserInfo(ctx context.Context, ghost *bridgev2.Ghost) (*bridgev2.UserInfo, error) {
+	if pk := metaid.ParseIGUserID(ghost.ID); pk != 0 && ic.Client != nil && ic.Client.HasNativeSession() {
+		user, err := ic.getNativeUser(ctx, pk)
+		if err != nil {
+			return nil, err
+		} else if user == nil {
+			return nil, nil
+		}
+		info := ic.wrapUserInfo(user.ToSlide())
+		info.ExtraUpdates = nil
+		return info, nil
+	}
 	// We can't get user info by FBID, and if the IGID is known, we should already have the profile.
 	return nil, nil
 }
@@ -89,6 +113,13 @@ func (ic *IGClient) wrapUserInfo(info *slidetypes.User) *bridgev2.UserInfo {
 		IsBot:        new(info.AIAgentType != ""),
 		ExtraUpdates: ic.updateGhostIGID(info.Username, info.ID, info.InteropMessagingUserFBID),
 	}
+}
+
+func (ic *IGClient) wrapViewerInfo(viewer *slidetypes.User) *bridgev2.UserInfo {
+	if viewer.Username == "" && viewer.FullName == "" {
+		return nil
+	}
+	return ic.wrapUserInfo(viewer)
 }
 
 func (ic *IGClient) wrapSearchResultInfo(info *slidetypes.SearchResult) *bridgev2.UserInfo {
@@ -136,7 +167,7 @@ func (ic *IGClient) saveThreadMappings(ctx context.Context, info *slidetypes.Thr
 	if err != nil {
 		return fmt.Errorf("failed to save IG chat ID mapping %s<->%d: %w", info.ID, info.ThreadKey, err)
 	}
-	for _, user := range info.Users {
+	for _, user := range slices.Concat(info.Users, info.LeftUsers) {
 		err = ic.Main.DB.PutFBIDForIGUser(ctx, user.ID, user.InteropMessagingUserFBID)
 		if err != nil {
 			return fmt.Errorf("failed to save IG user ID mapping %s<->%d: %w", user.ID, user.InteropMessagingUserFBID, err)
@@ -212,10 +243,11 @@ func (ic *IGClient) wrapChatInfo(info *slidetypes.ThreadInfo) *bridgev2.ChatInfo
 				event.StateTopic:                   powerDefault,
 				event.StateBeeperDisappearingTimer: powerDefault,
 			},
+			RoomMention: ptr.Ptr(powerDefault),
 		},
 	}
 	nicknames := threadNicknames(info.Nicknames)
-	addMember := func(member *slidetypes.User) {
+	addMember := func(member *slidetypes.User, userInfo *bridgev2.UserInfo) {
 		var powerLevel *int
 		if info.AdminUserIDs != nil {
 			powerLevel = ptr.Ptr(powerDefault)
@@ -228,18 +260,19 @@ func (ic *IGClient) wrapChatInfo(info *slidetypes.ThreadInfo) *bridgev2.ChatInfo
 			Membership:  event.MembershipJoin,
 			Nickname:    nicknames(member.InteropMessagingUserFBID),
 			PowerLevel:  powerLevel,
-			UserInfo:    ic.wrapUserInfo(member),
+			UserInfo:    userInfo,
 		})
 	}
 	for _, member := range info.Users {
-		addMember(member)
+		addMember(member, ic.wrapUserInfo(member))
 	}
-	addMember(info.Viewer)
+	viewerInfo := ic.wrapViewerInfo(info.Viewer)
+	addMember(info.Viewer, viewerInfo)
 	if len(info.Users) == 1 && info.ThreadKey == info.Users[0].InteropMessagingUserFBID {
 		members.OtherUserID = metaid.MakeUserID(info.ThreadKey)
 	} else if len(info.Users) == 0 && info.ThreadKey == info.Viewer.InteropMessagingUserFBID {
 		members.OtherUserID = metaid.MakeUserID(info.ThreadKey)
-		members.MemberMap = makeNoteToSelfMembers(members.OtherUserID, ic.wrapUserInfo(info.Viewer))
+		members.MemberMap = makeNoteToSelfMembers(members.OtherUserID, viewerInfo)
 	}
 	var blocked *bool
 	if roomType == database.RoomTypeDM && len(info.Users) == 1 {

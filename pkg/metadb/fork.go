@@ -64,10 +64,14 @@ func (db *MetaDB) forkDB() *dbutil.Database {
 }
 
 // Upgrade runs upstream's migrations, then the fork's. A database from before the split is moved
-// to upstream's numbering first, so upstream's own migrations run on it under their own numbers.
+// to upstream's numbering first, so upstream's own migrations run on it under their own numbers, and
+// the fork's old poll table is moved out of the way of upstream's.
 func (db *MetaDB) Upgrade(ctx context.Context) error {
 	if err := db.legacyForkNumbering(ctx); err != nil {
 		return fmt.Errorf("failed to move fork migrations to %s: %w", forkVersionTable, err)
+	}
+	if err := db.moveForkPollTable(ctx); err != nil {
+		return fmt.Errorf("failed to move the fork's poll table: %w", err)
 	}
 	if err := db.Database.Upgrade(ctx); err != nil {
 		return err
@@ -75,8 +79,26 @@ func (db *MetaDB) Upgrade(ctx context.Context) error {
 	return db.forkDB().Upgrade(ctx)
 }
 
-// legacyForkNumbering handles databases where 15-polls ran inside meta_version: meta_poll exists
-// but mxg_meta_version does not. In that numbering v15 was polls and every later version was
+// hasForkPollTable tells whether meta_poll is the one this fork used to create. Upstream's v18 has a
+// table of the same name, without thread_key.
+func (db *MetaDB) hasForkPollTable(ctx context.Context) (bool, error) {
+	if exists, err := db.TableExists(ctx, "meta_poll"); err != nil || !exists {
+		return false, err
+	}
+	return db.ColumnExists(ctx, "meta_poll", "thread_key")
+}
+
+// moveForkPollTable renames the fork's poll table so that upstream's v18 can create its own.
+func (db *MetaDB) moveForkPollTable(ctx context.Context) error {
+	if ours, err := db.hasForkPollTable(ctx); err != nil || !ours {
+		return err
+	}
+	_, err := db.Exec(ctx, "ALTER TABLE meta_poll RENAME TO mxg_meta_poll")
+	return err
+}
+
+// legacyForkNumbering handles databases where 15-polls ran inside meta_version: the fork's meta_poll
+// exists but mxg_meta_version does not. In that numbering v15 was polls and every later version was
 // upstream's version plus one (16-thread-cutover was upstream's 15, 17-refresh-cutover-cache its
 // 16), so meta_version goes down by one and the fork's table is recorded at v1. Nothing else is
 // touched. It runs once: afterwards mxg_meta_version exists.
@@ -84,7 +106,7 @@ func (db *MetaDB) legacyForkNumbering(ctx context.Context) error {
 	if exists, err := db.TableExists(ctx, forkVersionTable); err != nil || exists {
 		return err
 	}
-	if exists, err := db.TableExists(ctx, "meta_poll"); err != nil || !exists {
+	if ours, err := db.hasForkPollTable(ctx); err != nil || !ours {
 		// A new database (or one from upstream): nothing to move, the fork schema is created fresh.
 		return err
 	}

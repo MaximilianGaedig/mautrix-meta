@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -54,7 +55,7 @@ func (c *Client) prepareInstagramWebCookieConsent(page *instagramCAALoginPage) e
 	valid := true
 	page.deferredCookies.ForEach(func(name, spec gjson.Result) bool {
 		switch name.String() {
-		case "_js_ig_did", "_js_mid", "_js_datr":
+		case "_js_ig_did", "_js_mid", "_js_datr", "csrftoken":
 		default:
 			valid = false
 			return false
@@ -114,7 +115,7 @@ func (c *Client) ContinueInstagramWebSessionAfterCookieConsent(ctx context.Conte
 		"opted_in_controls": []string{}, "ig_did": c.configs.BrowserConfigTable.PolarisSiteData.DeviceID,
 	})
 	if err != nil {
-		return nil, ErrInstagramWebCheckpointRequestFailed
+		return nil, fmt.Errorf("%w: %v", ErrInstagramWebCheckpointRequestFailed, err)
 	}
 	for name, value := range state.values {
 		c.cookies.Set(name, value)
@@ -126,7 +127,7 @@ func (c *Client) ContinueInstagramWebSessionAfterCookieConsent(ctx context.Conte
 	body = bytes.TrimPrefix(bytes.TrimSpace(body), httpclient.AntiJSPrefix)
 	root := gjson.ParseBytes(body)
 	graphErrors := root.Get("errors")
-	if !gjson.ValidBytes(body) || root.Get("data.ig_browser_terminal_consent_mutation.success").Type != gjson.True || root.Get("error").Exists() ||
+	if !json.Valid(body) || root.Get("data.ig_browser_terminal_consent_mutation.success").Type != gjson.True || root.Get("error").Exists() ||
 		(graphErrors.Type != gjson.Null && (!graphErrors.IsArray() || len(graphErrors.Array()) != 0)) {
 		return nil, ErrInstagramWebCheckpointRequestFailed
 	}

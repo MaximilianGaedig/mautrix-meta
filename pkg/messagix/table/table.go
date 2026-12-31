@@ -65,6 +65,11 @@ type LSTable struct {
 	LSDeleteThenInsertMessage                        []*LSDeleteThenInsertMessage                        `json:",omitempty"`
 	LSResetUserBlockStatus                           []*LSResetUserBlockStatus                           `json:",omitempty"`
 	LSUpdateCommunityMemberBlockStatus               []*LSUpdateCommunityMemberBlockStatus               `json:",omitempty"`
+	LSUpdateSelectiveSyncStateV2                     []*LSUpdateSelectiveSyncStateV2                     `json:",omitempty"`
+	LSUpdateSelectiveSyncState                       []*LSUpdateSelectiveSyncState                       `json:",omitempty"`
+	LSUpdateCommunityThreadStaleState                []*LSUpdateCommunityThreadStaleState                `json:",omitempty"`
+	LSVerifyAndUpsertThreadQueueSequenceID           []*LSVerifyAndUpsertThreadQueueSequenceID           `json:",omitempty"`
+	LSMarkJoinedCommunityThreadsStale                []*LSMarkJoinedCommunityThreadsStale                `json:",omitempty"`
 	LSUpdatePublicChannelMemberBlockStatus           []*LSUpdatePublicChannelMemberBlockStatus           `json:",omitempty"`
 	LSUpdateThreadSnippetFromLastMessage             []*LSUpdateThreadSnippetFromLastMessage             `json:",omitempty"`
 	LSUpdateForRollCallMessageDeleted                []*LSUpdateForRollCallMessageDeleted                `json:",omitempty"`
@@ -143,9 +148,13 @@ type LSTable struct {
 	LSDeletePartialThread                            []*LSDeletePartialThread                            `json:",omitempty"`
 	LSAddPollForThread                               []*LSAddPollForThread                               `json:",omitempty"`
 	LSAddPollOption                                  []*LSAddPollOption                                  `json:",omitempty"`
-	LSAddPollOptionV2                                []*LSAddPollOption                                  `json:",omitempty"`
+	LSAddPollOptionV2                                []*LSAddPollOptionV2                                `json:",omitempty"`
 	LSAddPollVote                                    []*LSAddPollVote                                    `json:",omitempty"`
 	LSAddPollVoteV2                                  []*LSAddPollVote                                    `json:",omitempty"`
+	LSRemovePollVoteV2                               []*LSAddPollVote                                    `json:",omitempty"`
+	LSHandlePlaceholderPollData                      []*LSHandlePlaceholderPollData                      `json:",omitempty"`
+	LSUpdatePollAdminMessageSummary                  []*LSUpdatePollAdminMessageSummary                  `json:",omitempty"`
+	LSVerifyPollExists                               []*LSVerifyPollExists                               `json:",omitempty"`
 	LSUpdateThreadMuteSetting                        []*LSUpdateThreadMuteSetting                        `json:",omitempty"`
 	LSInsertAttachment                               []*LSInsertAttachment                               `json:",omitempty"`
 	LSUpdateExtraAttachmentColumns                   []*LSUpdateExtraAttachmentColumns                   `json:",omitempty"`
@@ -277,6 +286,11 @@ var SPTable = map[string]string{
 	"deleteThenInsertMessage":                        "LSDeleteThenInsertMessage",
 	"resetUserBlockStatus":                           "LSResetUserBlockStatus",
 	"updateCommunityMemberBlockStatus":               "LSUpdateCommunityMemberBlockStatus",
+	"updateSelectiveSyncStateV2":                     "LSUpdateSelectiveSyncStateV2",
+	"updateSelectiveSyncState":                       "LSUpdateSelectiveSyncState",
+	"updateCommunityThreadStaleState":                "LSUpdateCommunityThreadStaleState",
+	"verifyAndUpsertThreadQueueSequenceID":           "LSVerifyAndUpsertThreadQueueSequenceID",
+	"markJoinedCommunityThreadsStale":                "LSMarkJoinedCommunityThreadsStale",
 	"updatePublicChannelMemberBlockStatus":           "LSUpdatePublicChannelMemberBlockStatus",
 	"deleteThenInsertContact":                        "LSDeleteThenInsertContact",
 	"updateTypingIndicator":                          "LSUpdateTypingIndicator",
@@ -321,7 +335,11 @@ var SPTable = map[string]string{
 	"addPollOptionV2":                                "LSAddPollOptionV2",
 	"addPollVote":                                    "LSAddPollVote",
 	"addPollVoteV2":                                  "LSAddPollVoteV2",
+	"removePollVoteV2":                               "LSRemovePollVoteV2",
+	"handlePlaceholderPollData":                      "LSHandlePlaceholderPollData",
 	"addPollForThread":                               "LSAddPollForThread",
+	"updatePollAdminMessageSummary":                  "LSUpdatePollAdminMessageSummary",
+	"verifyPollExists":                               "LSVerifyPollExists",
 	"deleteReaction":                                 "LSDeleteReaction",
 	"updateThreadMuteSetting":                        "LSUpdateThreadMuteSetting",
 	"insertAttachment":                               "LSInsertAttachment",

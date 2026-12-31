@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -89,12 +90,12 @@ func parseInstagramWebCheckpointResponse(body []byte) (instagramWebCheckpointSte
 	return step, err
 }
 
-func instagramWebCheckpointMethod(step instagramWebCheckpointStep) string {
+func instagramWebCheckpointMethod(step instagramWebCheckpointStep) TwoFactorMethod {
 	switch step.ChallengeType {
 	case "VerifyEmailCodeForm":
-		return "EMAIL"
+		return TwoFactorMethodEmail
 	case "VerifySMSCodeForm", "VerifySMSCodeFormForSMSCaptcha":
-		return "SMS"
+		return TwoFactorMethodSMS
 	default:
 		return ""
 	}
@@ -170,8 +171,8 @@ func (c *Client) startInstagramWebCheckpoint(
 		csrfToken:     csrfToken,
 		checkpointURL: checkpointURL,
 	}
-	c.log.Debug().Str("challenge_type", method).Msg("Started Instagram web checkpoint")
-	return &InstagramWebTwoFactorChallenge{Email: method == "EMAIL", SMS: method == "SMS"}, nil
+	c.log.Debug().Str("challenge_type", string(method)).Msg("Started Instagram web checkpoint")
+	return &InstagramWebTwoFactorChallenge{Method: method}, nil
 }
 
 func (c *Client) renderInstagramWebCheckpoint(
@@ -236,7 +237,7 @@ func (c *Client) selectInstagramWebCheckpointMethod(
 	ctx context.Context,
 	checkpointURL,
 	choice string,
-) (method string, tryAnotherMethod bool, err error) {
+) (method TwoFactorMethod, tryAnotherMethod bool, err error) {
 	response, body, requestErr := c.instagramWebCheckpointRequest(
 		ctx,
 		checkpointURL,
@@ -475,7 +476,7 @@ func (c *Client) instagramWebCheckpointRequest(
 								errors.Is(requestErr, context.Canceled) || errors.Is(requestErr, context.DeadlineExceeded) {
 								return response, body, requestErr
 							}
-							return response, body, ErrInstagramWebCheckpointRequestFailed
+							return response, body, fmt.Errorf("%w: %v", ErrInstagramWebCheckpointRequestFailed, requestErr)
 						}
 						c.log.Debug().Int("status_code", response.StatusCode).Str("redirect_source", "final_url").
 							Fields(instagramAuthPlatformURLDiagnostics(requestURL, response.Request.URL.String())).Msg("Rejected Instagram AuthPlatform redirect")
@@ -494,5 +495,5 @@ func (c *Client) instagramWebCheckpointRequest(
 		errors.Is(requestErr, context.Canceled) || errors.Is(requestErr, context.DeadlineExceeded) {
 		return response, body, requestErr
 	}
-	return response, body, ErrInstagramWebCheckpointRequestFailed
+	return response, body, fmt.Errorf("%w: %v", ErrInstagramWebCheckpointRequestFailed, requestErr)
 }

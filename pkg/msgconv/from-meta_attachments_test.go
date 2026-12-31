@@ -52,7 +52,7 @@ func TestMessengerMessageWithSeveralAttachments(t *testing.T) {
 		Bridge: &bridgev2.Bridge{Matrix: directMediaMatrix{}},
 	}
 	login := &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "1000"}}
-	cm := mc.ToMatrix(context.Background(), portal, nil, login, nil, networkid.MessageID(msgID), insert[0])
+	cm, _ := mc.ToMatrix(context.Background(), portal, nil, login, nil, networkid.MessageID(msgID), insert[0])
 
 	var media []*bridgev2.ConvertedMessagePart
 	var texts []string

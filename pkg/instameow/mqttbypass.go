@@ -24,11 +24,13 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"go.mau.fi/mautrix-meta/pkg/instameow/thrift"
 	"go.mau.fi/mautrix-meta/pkg/instameow/thrift/mqttbypass"
 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
+	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
 )
 
 type indicateActivity struct {
@@ -95,16 +97,16 @@ func (c *Client) getMQTTBypassSocketOptions() dgw.SocketOptions {
 		AppID:      c.configs.BrowserConfigTable.DGWWebConfig.AppID,
 		UserID:     c.configs.BrowserConfigTable.PolarisViewer.ID,
 		DeviceID:   c.configs.BrowserConfigTable.IGDMqttWebDeviceID.ClientID,
-		OnConnect: func(ctx context.Context, _ func(error)) error {
+		OnConnect: func(ctx context.Context, s *dgw.Socket, fatalError func(error)) error {
 			connect := &mqttbypass.ConnectRequest{
 				DeviceId:     c.configs.BrowserConfigTable.IGDMqttWebDeviceID.ClientID,
 				Subscription: &mqttbypass.SubscribeRequest{Topics: []string{}},
 			}
 			if session := c.mobileSession.Load(); session != nil {
 				appInfo, err := json.Marshal(map[string]string{
-					"capabilities":              "3brTv10=",
-					"app_version":               instagramMobileAppVersion,
-					"User-Agent":                instagramMobileUserAgent,
+					"capabilities":              useragent.IGAndroidCapabilities,
+					"app_version":               useragent.IGAndroidAppVersion,
+					"User-Agent":                useragent.IGAndroidUserAgent,
 					"Accept-Language":           "en-US",
 					"platform":                  "android",
 					"ig_mqtt_route":             "django",
@@ -115,7 +117,7 @@ func (c *Client) getMQTTBypassSocketOptions() dgw.SocketOptions {
 				}
 				appInfoString := string(appInfo)
 				connect.ClientCapabilities = 23
-				connect.UserAgent = instagramMobileUserAgent
+				connect.UserAgent = useragent.IGAndroidUserAgent
 				connect.DeviceId = session.Device.DeviceID
 				connect.FamilyDeviceId = session.Device.PhoneID
 				connect.Subscription.Topics = []string{"/ig_send_message_response"}
@@ -127,9 +129,22 @@ func (c *Client) getMQTTBypassSocketOptions() dgw.SocketOptions {
 			if err != nil {
 				return err
 			}
-			stream, err := c.mqttBypassSocket.EstablishStream(ctx, dgw.StreamInit{
+			if expectedSocket := c.mqttBypassSocket.Load(); s != expectedSocket {
+				return fmt.Errorf("socket changed during stream init, expected %p, got %p", expectedSocket, s)
+			}
+			var params json.RawMessage
+			if c.mobileSession.Load() != nil {
+				if params, err = newMQTTBypassStreamParameters(); err != nil {
+					return err
+				}
+			}
+			stream, err := s.EstablishStream(ctx, dgw.StreamInit{
+				Parameters:   params,
 				InitPayload:  payload,
 				FrameHandler: c.handleMQTTBypassFrame,
+				OnClose: func(dgw.EndOfDataReason) {
+					fatalError(errors.New("mqttbypass stream closed"))
+				},
 			})
 			if err != nil {
 				c.log.Err(err).Msg("Failed to establish main stream")
@@ -150,17 +165,20 @@ func (c *Client) getMQTTBypassSocketOptions() dgw.SocketOptions {
 	return options
 }
 
-func (c *Client) mqttBypassNativeHeaders() http.Header {
+func (c *Client) mqttBypassNativeHeaders() (http.Header, error) {
 	session := c.mobileSession.Load()
-	return nativeStreamHeaders(session, "authorization="+session.Authorization, session.UserID, "MqttBypass")
+	if session == nil {
+		return nil, ErrNativeSessionMissing
+	}
+	return nativeStreamHeaders(session, "authorization="+session.Authorization, session.UserID, "MqttBypass", uuid.NewString(), session.DirectRegionHint), nil
 }
 
 func (c *Client) connectMQTTBypassSocket(ctx context.Context) {
 	c.mqttBypassConnectLock.Lock()
-	sock := c.mqttBypassSocket
+	sock := c.mqttBypassSocket.Load()
 	if sock == nil {
 		sock = dgw.NewSocket(c.getMQTTBypassSocketOptions())
-		c.mqttBypassSocket = sock
+		c.mqttBypassSocket.Store(sock)
 		c.mqttBypassConnected.Clear()
 	}
 	c.mqttBypassConnectLock.Unlock()
@@ -174,10 +192,9 @@ func (c *Client) connectMQTTBypassSocket(ctx context.Context) {
 	}
 
 	c.mqttBypassConnectLock.Lock()
-	if c.mqttBypassSocket == nil || c.mqttBypassSocket == sock {
-		c.mqttBypassStream.Store(nil)
+	if c.mqttBypassSocket.Load() == nil || c.mqttBypassSocket.CompareAndSwap(sock, nil) {
 		// Let anything waiting for the connection fail immediately when unauthorized
-		if dgw.IsUnauthorized(err) {
+		if dgw.IsUnauthorized(err) || errors.Is(err, ErrNativeSessionMissing) {
 			c.mqttBypassConnected.Set()
 		} else {
 			c.mqttBypassConnected.Clear()
@@ -189,9 +206,8 @@ func (c *Client) connectMQTTBypassSocket(ctx context.Context) {
 func (c *Client) disconnectMQTTBypass() {
 	c.mqttBypassConnectLock.Lock()
 	defer c.mqttBypassConnectLock.Unlock()
-	if c.mqttBypassSocket != nil {
-		c.mqttBypassSocket.Disconnect()
-		c.mqttBypassSocket = nil
+	if s := c.mqttBypassSocket.Swap(nil); s != nil {
+		s.Disconnect()
 	}
 }
 

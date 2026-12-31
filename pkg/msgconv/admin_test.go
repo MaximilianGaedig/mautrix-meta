@@ -18,7 +18,7 @@ func adminMessage(shownByState bool) *table.WrappedMessage {
 
 func TestAdminMessagesAreBridged(t *testing.T) {
 	mc := &MessageConverter{}
-	cm := mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", adminMessage(false))
+	cm, _ := mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", adminMessage(false))
 	if len(cm.Parts) != 1 || cm.Parts[0].DontBridge {
 		t.Fatalf("a service message must be bridged: %+v", cm.Parts)
 	}
@@ -29,7 +29,7 @@ func TestAdminMessagesAreBridged(t *testing.T) {
 
 func TestAdminMessagesShownByStateAreNot(t *testing.T) {
 	mc := &MessageConverter{}
-	cm := mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", adminMessage(true))
+	cm, _ := mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", adminMessage(true))
 	if len(cm.Parts) != 1 || !cm.Parts[0].DontBridge {
 		t.Fatalf("an admin text that room state already shows must not be bridged: %+v", cm.Parts)
 	}
@@ -38,12 +38,12 @@ func TestAdminMessagesShownByStateAreNot(t *testing.T) {
 func TestForwardedMessengerMessageIsLabelled(t *testing.T) {
 	mc := &MessageConverter{}
 	msg := &table.WrappedMessage{LSInsertMessage: &table.LSInsertMessage{Text: "look at this", IsForwarded: true, ForwardScore: 1}}
-	cm := mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
+	cm, _ := mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
 	if got := cm.Parts[0].Content.Body; got != "↷ Forwarded\n\nlook at this" {
 		t.Errorf("body = %q", got)
 	}
 	msg.IsForwarded = false
-	cm = mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
+	cm, _ = mc.ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
 	if got := cm.Parts[0].Content.Body; got != "look at this" {
 		t.Errorf("an ordinary message must not be labelled: %q", got)
 	}
@@ -76,20 +76,20 @@ func TestCallLogAdminText(t *testing.T) {
 
 func TestAdminTextAboutACallIsNotBridgedWhenTheCallLogShowsIt(t *testing.T) {
 	msg := &table.WrappedMessage{LSInsertMessage: &table.LSInsertMessage{Text: "You missed a video call from Anna.", IsAdminMessage: true}}
-	cm := (&MessageConverter{CallLogShown: true}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
+	cm, _ := (&MessageConverter{CallLogShown: true}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
 	if len(cm.Parts) != 1 || !cm.Parts[0].DontBridge {
 		t.Fatalf("the call log line says it already: %+v", cm.Parts)
 	}
-	cm = (&MessageConverter{}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
+	cm, _ = (&MessageConverter{}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", msg)
 	if cm.Parts[0].DontBridge {
 		t.Error("without a call log the admin text is all there is to say about the call")
 	}
 	other := &table.WrappedMessage{LSInsertMessage: &table.LSInsertMessage{Text: "Anna named the group Trip.", IsAdminMessage: true}}
-	if cm := (&MessageConverter{CallLogShown: true}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", other); cm.Parts[0].DontBridge {
+	if cm, _ := (&MessageConverter{CallLogShown: true}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", other); cm.Parts[0].DontBridge {
 		t.Error("other admin texts stay")
 	}
 	chat := &table.WrappedMessage{LSInsertMessage: &table.LSInsertMessage{Text: "You missed a call from Anna, call me"}}
-	if cm := (&MessageConverter{CallLogShown: true}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", chat); cm.Parts[0].DontBridge {
+	if cm, _ := (&MessageConverter{CallLogShown: true}).ToMatrix(context.Background(), nil, nil, nil, nil, "mid.x", chat); cm.Parts[0].DontBridge {
 		t.Error("a person's message that reads like a call log is still a message")
 	}
 }

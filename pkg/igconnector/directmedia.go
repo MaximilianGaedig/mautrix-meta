@@ -22,8 +22,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -34,9 +38,11 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/mediaproxy"
 
+	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
 	"go.mau.fi/mautrix-meta/pkg/messagix/responses"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
+	"go.mau.fi/mautrix-meta/pkg/msgconv/igconv"
 	"go.mau.fi/mautrix-meta/pkg/msgconv/mediadl"
 )
 
@@ -51,6 +57,10 @@ var ErrXMAReloadNeeded = mautrix.RespError{
 	Err:        "Story or reel must be refetched from Instagram",
 	StatusCode: http.StatusNotFound,
 }
+
+var ErrMediaGone = mautrix.MNotFound.WithMessage("Media no longer exists")
+
+var errTargetUnavailable = errors.New("target message is now an unavailable placeholder")
 
 func (ic *IGClient) ResolveMedia(ctx context.Context, portal *bridgev2.Portal, msg *database.Message, unresolvedMedia json.RawMessage) (*bridgev2.ResolvedMedia, error) {
 	edit, err := ic.Main.MsgConv.FetchUnresolvedXMA(ctx, ic.Client, ic.UserLogin, portal, msg, unresolvedMedia)
@@ -83,7 +93,7 @@ func (ic *IGConnector) Download(ctx context.Context, mediaID networkid.MediaID, 
 		return nil, err
 	} else if msg == nil {
 		zerolog.Ctx(ctx).Trace().Any("media_info", mediaInfo).Msg("Message not found in database")
-		return nil, fmt.Errorf("message not found")
+		return nil, bridgev2.ErrDirectMediaMessageNotFound
 	}
 
 	msgMeta := msg.Metadata.(*metaid.MessageMetadata)
@@ -101,6 +111,10 @@ func (ic *IGConnector) Download(ctx context.Context, mediaID networkid.MediaID, 
 	err = json.Unmarshal(dmm, &info)
 	if err != nil {
 		return nil, err
+	}
+
+	if info.Gone {
+		return nil, ErrMediaGone
 	}
 
 	log := zerolog.Ctx(ctx)
@@ -121,8 +135,17 @@ func (ic *IGConnector) Download(ctx context.Context, mediaID networkid.MediaID, 
 		refreshedURL, refreshErr := ic.refreshMediaURL(ctx, mediaInfo, msg, info)
 		if refreshErr != nil {
 			log.Warn().Err(refreshErr).Msg("Failed to refresh media URL")
+			if errors.Is(refreshErr, errTargetUnavailable) {
+				ic.markMediaGone(ctx, mediaInfo, msg, info)
+				return nil, ErrMediaGone
+			} else if errors.Is(refreshErr, instameow.ErrMediaNotFound) {
+				if info.StoryMediaID != "" {
+					return nil, igconv.ErrStoryUnavailable
+				}
+				return nil, igconv.ErrPostUnavailable
+			}
 			// Return the original error if refresh failed
-			return nil, err
+			return nil, mediadl.WrapDirectMediaError(err)
 		}
 
 		log.Debug().Str("refreshed_url", refreshedURL).Msg("Successfully refreshed media URL")
@@ -130,7 +153,7 @@ func (ic *IGConnector) Download(ctx context.Context, mediaID networkid.MediaID, 
 	}
 
 	if err != nil {
-		return nil, err
+		return nil, mediadl.WrapDirectMediaError(err)
 	}
 
 	return &mediaproxy.GetMediaResponseData{
@@ -160,23 +183,39 @@ func (ic *IGConnector) refreshMediaURL(
 			return "", err
 		}
 		info.URL = refreshedURL
-		if mediaInfo.Type == metaid.DirectMediaTypeMetaXMA {
-			msg.Metadata.(*metaid.MessageMetadata).XMADirectMediaMeta, err = json.Marshal(info)
-		} else {
-			msg.Metadata.(*metaid.MessageMetadata).DirectMediaMeta, err = json.Marshal(info)
-		}
-		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to marshal updated direct media metadata")
-		} else if err = ic.Bridge.DB.Message.Update(ctx, msg); err != nil {
-			zerolog.Ctx(ctx).Err(err).Msg("Failed to update message in database after refreshing XMA media")
-		} else {
-			zerolog.Ctx(ctx).Debug().Msg("Updated message in database with refreshed XMA media URL")
-		}
+		ic.saveRefreshedMedia(ctx, mediaInfo, msg, info)
 		return refreshedURL, nil
 	} else if mediaInfo.Type == metaid.DirectMediaTypeMetaXMA {
 		return "", fmt.Errorf("can't refresh blob media for XMA type")
+	} else if info.FallbackURL != "" && client.Client.HasNativeSession() {
+		refreshedURL, err := client.Client.FetchMediaFallback(ctx, info.FallbackURL)
+		if err == nil {
+			info.URL = refreshedURL
+			info.ExpiresAt = jsontime.UM(mediadl.ParseExpiryFromURL(refreshedURL))
+			ic.saveRefreshedMedia(ctx, mediaInfo, msg, info)
+			return refreshedURL, nil
+		}
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to refresh media through its fallback URL, re-fetching messages")
 	}
 	return ic.refreshBlobMedia(ctx, client, msg, info)
+}
+
+func (ic *IGConnector) saveRefreshedMedia(ctx context.Context, mediaInfo *metaid.MediaInfo, msg *database.Message, info *mediadl.DirectMediaMeta) {
+	updated, err := json.Marshal(info)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to marshal updated direct media metadata")
+		return
+	}
+	if mediaInfo.Type == metaid.DirectMediaTypeMetaXMA {
+		msg.Metadata.(*metaid.MessageMetadata).XMADirectMediaMeta = updated
+	} else {
+		msg.Metadata.(*metaid.MessageMetadata).DirectMediaMeta = updated
+	}
+	if err = ic.Bridge.DB.Message.Update(ctx, msg); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to update message in database after refreshing media")
+	} else {
+		zerolog.Ctx(ctx).Debug().Msg("Updated message in database with refreshed media URL")
+	}
 }
 
 // refreshBlobMedia re-fetches messages to get fresh attachment URLs.
@@ -212,12 +251,26 @@ func (ic *IGConnector) refreshBlobMedia(
 		return "", fmt.Errorf("not a FB message ID: %s", msg.ID)
 	}
 
-	nextMsg, err := ic.Bridge.DB.Message.GetFirstNonFakePartAfterTime(ctx, msg.Room, msg.Timestamp.Add(1*time.Second))
-	if err != nil {
-		return "", fmt.Errorf("failed to get first message after time: %w", err)
-	}
 	var messages *slidetypes.SlideMessages
-	if nextMsg != nil {
+	if client.Client.HasNativeSession() {
+		log.Debug().
+			Int64("thread_key", threadKey).
+			Str("message_id", fbMsgID.ID).
+			Str("attachment_fbid", info.AttachmentFBID).
+			Int("part_index", info.PartIndex).
+			Msg("Refreshing blob media by re-fetching the native item")
+		item, err := client.Client.FetchNativeItem(ctx, meta.IGThreadID, fbMsgID.ID, msg.Timestamp)
+		if err != nil {
+			return "", fmt.Errorf("failed to fetch native item: %w", err)
+		}
+		itemMsg := item.ToSlide(nil, 0)
+		if itemMsg == nil {
+			return "", fmt.Errorf("unsupported native item type %s", item.ItemType)
+		}
+		messages = &slidetypes.SlideMessages{Edges: []slidetypes.Node[*slidetypes.Message]{{Node: itemMsg}}}
+	} else if nextMsg, err := ic.Bridge.DB.Message.GetFirstNonFakePartAfterTime(ctx, msg.Room, msg.Timestamp.Add(1*time.Second)); err != nil {
+		return "", fmt.Errorf("failed to get first message after time: %w", err)
+	} else if nextMsg != nil {
 		nextMsgID, ok := metaid.ParseMessageID(nextMsg.ID).(metaid.ParsedFBMessageID)
 		if !ok {
 			return "", fmt.Errorf("next message is not a FB message ID: %s", nextMsg.ID)
@@ -255,9 +308,18 @@ func (ic *IGConnector) refreshBlobMedia(
 
 	var resultURL string
 	var updatedCount int
+	var targetInPage bool
+	var targetTypeName string
+	var targetAttachmentKeys []string
+	var targetXMA *slidetypes.XMAContent
 
 	// Process ALL fetched messages, updating their URLs in the database
 	for _, edge := range messages.Edges {
+		isTarget := edge.Node.ID == fbMsgID.ID
+		if isTarget {
+			targetInPage = true
+			targetTypeName = edge.Node.Content.TypeName
+		}
 		// Build attachment URL map: AttachmentFbid -> fresh URL
 		attachmentURLs := make(map[string]string)
 		switch content := edge.Node.Content.Content.(type) {
@@ -271,6 +333,10 @@ func (ic *IGConnector) refreshBlobMedia(
 			}
 		case *slidetypes.MessageContentAudio:
 			for _, att := range content.AudioAttachments {
+				attachmentURLs[att.AttachmentFBID] = att.AttachmentCDNURL
+			}
+		case *slidetypes.MessageContentFile:
+			if att := content.Attachment; att != nil {
 				attachmentURLs[att.AttachmentFBID] = att.AttachmentCDNURL
 			}
 		case *slidetypes.MessageContentMultiMedia:
@@ -305,6 +371,12 @@ func (ic *IGConnector) refreshBlobMedia(
 			}
 		default:
 			continue
+		}
+		if isTarget {
+			targetAttachmentKeys = slices.Sorted(maps.Keys(attachmentURLs))
+			if xmaContent, ok := edge.Node.Content.Content.(*slidetypes.MessageContentXMA); ok {
+				targetXMA = xmaContent.XMA
+			}
 		}
 
 		if len(attachmentURLs) == 0 {
@@ -345,6 +417,7 @@ func (ic *IGConnector) refreshBlobMedia(
 			// Update the stored URL and expiry
 			dmm.URL = freshURL
 			dmm.ExpiresAt = jsontime.UM(mediadl.ParseExpiryFromURL(freshURL))
+			dmm.Gone = false
 
 			updatedMeta, err := json.Marshal(dmm)
 			if err != nil {
@@ -372,13 +445,62 @@ func (ic *IGConnector) refreshBlobMedia(
 		}
 	}
 
-	log.Debug().Int("updated_count", updatedCount).Msg("Finished refreshing blob media URLs")
+	logEvt := log.Debug().
+		Int("updated_count", updatedCount).
+		Int("fetched_count", len(messages.Edges)).
+		Bool("target_in_page", targetInPage).
+		Str("target_typename", targetTypeName).
+		Strs("target_attachment_keys", targetAttachmentKeys)
+	if targetXMA != nil {
+		logEvt = logEvt.
+			Str("target_xma_typename", targetXMA.Typename).
+			Strs("target_xma_set_fields", nonEmptyJSONFields(targetXMA))
+	}
+	if msgMeta, ok := msg.Metadata.(*metaid.MessageMetadata); ok {
+		logEvt = logEvt.Bool("stored_xma_fetched", msgMeta.XMAFetched)
+		if msgMeta.XMAFetchMeta != nil {
+			logEvt = logEvt.Bool("stored_xma_is_story", msgMeta.XMAFetchMeta.IsStory)
+		}
+	}
+	logEvt.Msg("Finished refreshing blob media URLs")
 
 	if resultURL != "" {
 		return resultURL, nil
+	} else if targetXMA != nil && len(targetAttachmentKeys) == 0 && strings.HasSuffix(targetXMA.Typename, "PlaceholderXMA") {
+		return "", fmt.Errorf("%w (%s)", errTargetUnavailable, targetXMA.Typename)
 	}
 
 	return "", fmt.Errorf("target attachment not found in re-fetched messages")
+}
+
+func (ic *IGConnector) markMediaGone(ctx context.Context, mediaInfo *metaid.MediaInfo, msg *database.Message, info *mediadl.DirectMediaMeta) {
+	info.Gone = true
+	updated, err := json.Marshal(info)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to marshal direct media metadata to mark media as gone")
+		return
+	}
+	msgMeta := msg.Metadata.(*metaid.MessageMetadata)
+	if mediaInfo.Type == metaid.DirectMediaTypeMetaXMA {
+		msgMeta.XMADirectMediaMeta = updated
+	} else {
+		msgMeta.DirectMediaMeta = updated
+	}
+	if err = ic.Bridge.DB.Message.Update(ctx, msg); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to mark media as gone in database")
+	}
+}
+
+func nonEmptyJSONFields(val any) []string {
+	rv := reflect.Indirect(reflect.ValueOf(val))
+	var fields []string
+	for i := range rv.NumField() {
+		name, _, _ := strings.Cut(rv.Type().Field(i).Tag.Get("json"), ",")
+		if name != "" && !rv.Field(i).IsZero() {
+			fields = append(fields, name)
+		}
+	}
+	return fields
 }
 
 // refreshXMAMedia fetches fresh URLs using Instagram API for XMA attachments
@@ -414,8 +536,7 @@ func (ic *IGConnector) refreshXMAMedia(
 				return extractBestURL(&item.Items)
 			}
 		}
-		// If exact match not found, use first item
-		return extractBestURL(&reel.Items[0].Items)
+		return "", fmt.Errorf("story not found in reel")
 	}
 
 	// Handle story refresh (type 2: has StoryMediaID but not StoryReelID)
@@ -446,36 +567,18 @@ func (ic *IGConnector) refreshXMAMedia(
 		if len(resp.Items) == 0 {
 			return "", fmt.Errorf("empty response from FetchMedia")
 		}
-		return extractBestURL(resp.Items[0])
+		bestURL, err := extractBestURL(resp.Items[0])
+		if err == nil && len(resp.Items[0].VideoVersions) > 0 {
+			igconv.LogVideoAudioInfo(ctx, resp.Items[0], bestURL)
+		}
+		return bestURL, err
 	}
 
 	return "", fmt.Errorf("no XMA identifiers available for refresh")
 }
 
 func extractBestURL(item *responses.Items) (string, error) {
-	var bestURL string
-	var bestRes int
-
-	// Find the highest resolution video, if any
-	for _, ver := range item.VideoVersions {
-		res := ver.Width * ver.Height
-		if res > bestRes {
-			bestURL = ver.URL
-			bestRes = res
-		}
-	}
-
-	// Find the highest resolution image if no video
-	if bestURL == "" {
-		for _, ver := range item.ImageVersions2.Candidates {
-			res := ver.Width * ver.Height
-			if res > bestRes {
-				bestURL = ver.URL
-				bestRes = res
-			}
-		}
-	}
-
+	bestURL, _, _, _ := responses.BestURL(item.VideoVersions, item.ImageVersions2)
 	if bestURL == "" {
 		return "", fmt.Errorf("no URL found in response")
 	}

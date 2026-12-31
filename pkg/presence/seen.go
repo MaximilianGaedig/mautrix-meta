@@ -138,11 +138,11 @@ func GhostSeenSender(br *bridgev2.Bridge) SeenFunc {
 		if !ok || as.Matrix == nil {
 			return fmt.Errorf("ghost intent is %T, not an appservice intent", ghost.Intent)
 		}
-		if err = as.Matrix.EnsureRegistered(ctx); err != nil {
+		if err = as.Matrix().EnsureRegistered(ctx); err != nil {
 			return fmt.Errorf("failed to ensure ghost is registered: %w", err)
 		}
-		url := as.Matrix.BuildClientURL("unstable", "im.mxg.activity", "users", as.Matrix.UserID, "seen")
-		_, err = as.Matrix.MakeRequest(ctx, http.MethodPut, url, map[string]any{"ts": at.UnixMilli()}, nil)
+		url := as.Matrix().BuildClientURL("unstable", "im.mxg.activity", "users", as.Matrix().UserID, "seen")
+		_, err = as.Matrix().MakeRequest(ctx, http.MethodPut, url, map[string]any{"ts": at.UnixMilli()}, nil)
 		var httpErr mautrix.HTTPError
 		if errors.As(err, &httpErr) && httpErr.Response != nil &&
 			(httpErr.Response.StatusCode == http.StatusNotFound || httpErr.Response.StatusCode == http.StatusMethodNotAllowed) {

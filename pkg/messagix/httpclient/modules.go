@@ -41,6 +41,8 @@ func (m *ModuleParser) HandleRawJSON(data []byte, id string) error {
 	return nil
 }
 
+const maxBitmapIndex = 1 << 20
+
 func (m *ModuleParser) handleConfigData(configData *ModuleEntry, reflectedMs reflect.Value) error {
 	if len(configData.Data) < 3 {
 		return nil
@@ -52,6 +54,8 @@ func (m *ModuleParser) handleConfigData(configData *ModuleEntry, reflectedMs ref
 	}
 	if configID <= 0 {
 		return nil
+	} else if configID > maxBitmapIndex {
+		return fmt.Errorf("config id %d of %s is out of range", configID, configData.Name)
 	}
 
 	m.configs.Bitmap.BMap = append(m.configs.Bitmap.BMap, configID)
@@ -160,6 +164,10 @@ func (m *ModuleParser) handleRequire(data *ModuleEntry) error {
 			m.log.Debug().Int64("ls_version", m.configs.VersionID).Msg("Found LSVersion in SSJS")
 			break
 		}
+	case "HasteSupportData":
+		if len(data.Data) >= 3 {
+			m.handleHasteSupportData(data.Data[2])
+		}
 	case "RelayPrefetchedStreamCache":
 		if len(data.Data) < 3 {
 			return nil
@@ -167,10 +175,25 @@ func (m *ModuleParser) handleRequire(data *ModuleEntry) error {
 		var rpsc RelayPrefetchedStreamCache
 		if err := json.Unmarshal(data.Data[2], &rpsc); err != nil {
 			return err
+		} else if rpsc.BBox == nil || rpsc.BBox.BBox == nil || len(rpsc.BBox.BBox.Result) == 0 {
+			return nil
 		}
 		return m.handleLightSpeedQLRequest(rpsc.BBox.BBox.Result, m.parseGraphMethodName(rpsc.PreloadID))
 	}
 	return nil
+}
+
+var messengerOpenWritePaths = []string{"#.gkxData.9575.result", "#.qexData.2933.r", "#.qexData.2960.r", "#.qexData.848.r"}
+
+func (m *ModuleParser) handleHasteSupportData(data json.RawMessage) {
+	for _, path := range messengerOpenWritePaths {
+		for _, res := range gjson.GetBytes(data, path).Array() {
+			if res.Type == gjson.True {
+				m.log.Debug().Str("path", path).Msg("Messenger open write is enabled")
+				m.configs.MessengerOpenWrite = true
+			}
+		}
+	}
 }
 
 func (m *ModuleParser) handleLightSpeedQLRequest(data json.RawMessage, parserFunc string) error {
@@ -309,6 +332,9 @@ func (m *ModuleParser) HandleBootloaderPayload(payload json.RawMessage, bootload
 
 // s always start with :
 func (m *ModuleParser) parseCSRBit(s string) ([]int, error) {
+	if s == "" {
+		return nil, nil
+	}
 	bits := make([]int, 0)
 	splitUp := strings.Split(s[1:], ",")
 	for _, b := range splitUp {
@@ -318,6 +344,8 @@ func (m *ModuleParser) parseCSRBit(s string) ([]int, error) {
 		}
 		if conv == 0 {
 			continue
+		} else if conv < 0 || conv > maxBitmapIndex {
+			return nil, fmt.Errorf("messagix-moduleparser: csrbit %d is out of range", conv)
 		}
 		bits = append(bits, int(conv))
 	}

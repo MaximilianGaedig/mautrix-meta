@@ -16,7 +16,7 @@ import (
 )
 
 func TestInstagramWebPasswordUsesCurrentPrefixWithoutChangingLegacyFormat(t *testing.T) {
-	publicKey := strings.Repeat("00", 32)
+	publicKey := "09" + strings.Repeat("00", 31) // the curve's base point: x/crypto refuses the all-zero key
 	webPassword, err := EncryptInstagramWebPassword(1, publicKey, "test-password")
 	if err != nil {
 		t.Fatalf("failed to encrypt Instagram web password: %v", err)

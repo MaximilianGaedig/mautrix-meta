@@ -17,6 +17,7 @@
 package igconnector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,13 +36,16 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
 	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
+	"go.mau.fi/mautrix-meta/pkg/msgconv/igconv"
 )
 
 const (
 	DGWConnectionError        status.BridgeStateErrorCode = "ig-dgw-connection-error"
 	DGWConnectionUnauthorized status.BridgeStateErrorCode = "dgw-connection-unauthorized"
 	DGWMainStreamClosed       status.BridgeStateErrorCode = "dgw-main-stream-closed"
+	DGWMainStreamRejected     status.BridgeStateErrorCode = "ig-dgw-main-stream-rejected"
 	MetaCookieRemoved         status.BridgeStateErrorCode = "meta-cookie-removed"
 	MetaUserIDIsZero          status.BridgeStateErrorCode = "meta-user-id-is-zero"
 	NativeIGMissingUserID     status.BridgeStateErrorCode = "ig-connect-missing-user-id"
@@ -52,15 +56,18 @@ const (
 	IGChallengeRequired       status.BridgeStateErrorCode = "ig-challenge-required"
 	IGAccountSuspended        status.BridgeStateErrorCode = "ig-account-suspended"
 	IGConsentRequired         status.BridgeStateErrorCode = "ig-consent-required"
+	IGAccountRestricted       status.BridgeStateErrorCode = "ig-account-restricted"
 	FBCheckpointRequired      status.BridgeStateErrorCode = "fb-checkpoint-required"
 	MetaProxyUpdateFail       status.BridgeStateErrorCode = "meta-proxy-update-fail"
 	MetaNotInstagram          status.BridgeStateErrorCode = "meta-not-instagram-account"
+	IGWebPushStale            status.BridgeStateErrorCode = "ig-web-push-stale"
 )
 
 func init() {
 	status.BridgeStateHumanErrors.Update(status.BridgeStateErrorMap{
 		DGWConnectionError:        "Disconnected from server, trying to reconnect",
 		DGWMainStreamClosed:       "Unexpected repeated error connecting to Instagram server",
+		DGWMainStreamRejected:     "Instagram stopped accepting this session, please relogin to continue",
 		DGWConnectionUnauthorized: "Logged out, please relogin to continue",
 		MetaCookieRemoved:         "Logged out, please relogin to continue",
 		MetaUserIDIsZero:          "Logged out, please relogin to continue",
@@ -70,18 +77,20 @@ func init() {
 		IGAccountSuspended:        "Logged out, please check the Instagram website to continue",
 		IGChallengeRequired:       "Challenge required, please check the Instagram website to continue",
 		IGConsentRequired:         "Consent required, please check the Instagram website to continue",
+		IGAccountRestricted:       "Instagram is limiting your account, please check the Instagram app or website to continue",
 		FBCheckpointRequired:      "Checkpoint required, please check the Facebook website to continue",
 		MetaConnectError:          "Unknown connection error",
 		MetaProxyUpdateFail:       "Failed to update proxy",
 		MetaNotInstagram:          "Non-Instagram login present on Instagram-only bridge",
+		IGWebPushStale:            "Instagram stopped sending notifications, please relogin to restore them",
 	})
 }
 
 func (ic *IGClient) doWaitMailboxProcessed(ctx context.Context) error {
-	if !ic.mailboxProcessed.Load() {
+	if waitChan := ic.waitMailboxProcessed.Load(); waitChan != nil {
 		zerolog.Ctx(ctx).Warn().Msg("Blocking new event handling until mailbox is processed")
 		select {
-		case <-ic.waitMailboxProcessed:
+		case <-*waitChan:
 			zerolog.Ctx(ctx).Warn().Msg("Mailbox processed, unblocking new event handling")
 		case <-ctx.Done():
 			return ctx.Err()
@@ -94,7 +103,15 @@ func (ic *IGClient) handleIGEvent(ctx context.Context, rawEvt slidetypes.ClientE
 	switch evt := rawEvt.(type) {
 	case *slidetypes.Connected:
 		ic.permanentErrored.Store(false)
-		ic.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+		ic.rejectedResnapshot.Store(false)
+		ic.accountStateRechecks.Store(0)
+		stale := ic.isWebPushStale(ctx)
+		ic.webPushStaleReported.Store(stale)
+		if stale {
+			ic.sendWebPushStaleState()
+		} else {
+			ic.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnected})
+		}
 		if evt.SubscribedSeqID >= evt.LatestSeqID {
 			ic.catchingUpTo = 0
 			go func() {
@@ -105,16 +122,23 @@ func (ic *IGClient) handleIGEvent(ctx context.Context, rawEvt slidetypes.ClientE
 		} else {
 			ic.catchingUpTo = evt.LatestSeqID
 		}
-		if !ic.LoginMeta.BackfillCompleted && !ic.Main.Bridge.Background && ic.Main.Config.ThreadBackfill.Enabled() {
-			go ic.doChatBackfill(ctx, "", time.Time{})
+		if !ic.Main.Bridge.Background && ic.Main.Config.ThreadBackfill.Enabled() {
+			go func() {
+				if ic.doWaitMailboxProcessed(ctx) == nil {
+					ic.doChatBackfill(ctx, "", time.Time{})
+				}
+			}()
 		}
 		return nil
 	case *slidetypes.Disconnected:
 		stateEvt := status.StateTransientDisconnect
 		errCode := DGWConnectionError
 		var retErr error
-		if dgw.IsUnauthorized(evt.Error) || errors.Is(evt.Error, instameow.ErrUserIDMissing) {
-			// TODO do full reconnect instead of this?
+		if dgw.IsUnauthorized(evt.Error) && ic.canReconnect() {
+			ic.UserLogin.Log.Debug().Err(evt.Error).Msg("Doing full reconnect after connection was unauthorized")
+			retErr = fmt.Errorf("connection unauthorized; doing full reconnect")
+			go ic.FullReconnect(false, true)
+		} else if dgw.IsUnauthorized(evt.Error) || errors.Is(evt.Error, instameow.ErrUserIDMissing) {
 			stateEvt = status.StateBadCredentials
 			errCode = DGWConnectionUnauthorized
 			if errors.Is(evt.Error, instameow.ErrUserIDMissing) {
@@ -123,11 +147,21 @@ func (ic *IGClient) handleIGEvent(ctx context.Context, rawEvt slidetypes.ClientE
 			retErr = fmt.Errorf("connection unauthorized; stop reconnects")
 			ic.permanentErrored.Store(true)
 			ic.cancelPeriodicReconnect()
+		} else if errors.Is(evt.Error, instameow.ErrMainStreamRejected) && ic.rejectedResnapshot.Load() {
+			stateEvt = status.StateBadCredentials
+			errCode = DGWMainStreamRejected
+			retErr = fmt.Errorf("main stream rejected after new snapshot; stop reconnects")
+			ic.permanentErrored.Store(true)
+			ic.cancelPeriodicReconnect()
+		} else if errors.Is(evt.Error, instameow.ErrMainStreamRejected) && !ic.Main.Bridge.Background && !ic.rejectedResnapshot.Swap(true) {
+			ic.UserLogin.Log.Debug().Err(evt.Error).Msg("Doing full reconnect with a new snapshot after main stream was rejected")
+			retErr = fmt.Errorf("main stream rejected; doing full reconnect with a new snapshot")
+			ic.cancelPeriodicReconnect()
+			go ic.FullReconnect(true, false)
 		} else if evt.FailureCount > 5 && errors.Is(evt.Error, instameow.ErrMainStreamClosed) {
 			stateEvt = status.StateUnknownError
 			errCode = DGWMainStreamClosed
 			retErr = fmt.Errorf("main stream closed too many times; stop reconnects")
-			ic.permanentErrored.Store(true)
 			ic.cancelPeriodicReconnect()
 		}
 		ic.UserLogin.BridgeState.Send(status.BridgeState{
@@ -199,6 +233,12 @@ func (ic *IGClient) wrapChatResync(thread *slidetypes.ThreadInfo, useBundle bool
 	}
 }
 
+func bundleNativeThread(evt *simplevent.ChatResync, thread *slidetypes.ThreadInfo) {
+	if thread.SlideMessages != nil {
+		evt.BundledBackfillData = &nativeThreadBundle{Thread: thread}
+	}
+}
+
 func (ic *IGClient) getAndResyncThread(ctx context.Context, threadIGID, source string) (networkid.PortalKey, error) {
 	zerolog.Ctx(ctx).Debug().Str("thread_igid", threadIGID).Msg("Fetching and resyncing thread")
 	resp, err := ic.Client.GetThread(ctx, slidetypes.MakeGetThreadInfoRequest(threadIGID))
@@ -226,6 +266,33 @@ func (ic *IGClient) getAndResyncThread(ctx context.Context, threadIGID, source s
 	return evt.PortalKey, nil
 }
 
+func (ic *IGClient) resyncMissingThread(threadIGID string, resync func(ctx context.Context, threadID, source string) (networkid.PortalKey, error)) {
+	if !ic.missingThreads.Add(threadIGID) {
+		return
+	}
+	defer ic.missingThreads.Remove(threadIGID)
+	log := ic.UserLogin.Log.With().Str("action", "resync missing thread").Str("thread_igid", threadIGID).Logger()
+	ctx := log.WithContext(ic.Main.Bridge.BackgroundCtx)
+	delay := 2 * time.Second
+	for range 10 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return
+		}
+		delay *= 2
+		if ic.Client == nil {
+			return
+		} else if _, err := resync(ctx, threadIGID, "missing thread"); err == nil {
+			return
+		} else if !errors.Is(err, httpclient.ErrRateLimited) {
+			log.Err(err).Msg("Failed to resync missing thread")
+			return
+		}
+	}
+	log.Warn().Msg("Giving up on resyncing missing thread")
+}
+
 func (ic *IGClient) ensurePortal(ctx context.Context, threadIGID string, allowCreate bool, source string) (networkid.PortalKey, bool, error) {
 	if threadIGID == "" {
 		return networkid.PortalKey{}, false, nil
@@ -249,7 +316,7 @@ func (ic *IGClient) ensurePortal(ctx context.Context, threadIGID string, allowCr
 
 func (ic *IGClient) handleDelta(ctx context.Context, d *slidetypes.Delta) (retErr error) {
 	log := zerolog.Ctx(ctx).With().
-		Str("delta_type", d.TypeName).
+		Str("delta_type", cmp.Or(d.TypeName, d.IrisDeltaType)).
 		Str("thread_fbid", d.ThreadIGID).
 		Logger()
 	ctx = log.WithContext(ctx)
@@ -277,8 +344,14 @@ func (ic *IGClient) handleDelta(ctx context.Context, d *slidetypes.Delta) (retEr
 		RawJSON("event_data", d.Raw).
 		Msg("Handling delta")
 
+	if d.ParseErr != nil {
+		log.Warn().Err(d.ParseErr).Msg("Ignoring unparseable native delta")
+		return nil
+	}
 	allowCreate := true
 	switch evt := d.Data.(type) {
+	case *slidetypes.NativePatchEvent:
+		return ic.handleNativeDelta(ctx, evt)
 	case *slidetypes.DeleteThreadEvent, *slidetypes.DeleteMessageEvent, *slidetypes.DeleteReactionEvent,
 		*slidetypes.ParticipantLeaveEvent, *slidetypes.MarkReadEvent, *slidetypes.MarkUnreadEvent,
 		*slidetypes.ReadReceiptEvent:
@@ -286,6 +359,7 @@ func (ic *IGClient) handleDelta(ctx context.Context, d *slidetypes.Delta) (retEr
 	case *slidetypes.PinThreadEvent:
 		allowCreate = evt.IsPinned
 	case *slidetypes.UpdateThreadFolderEvent:
+		allowCreate = evt.Folder != "OTHER"
 		log = log.With().
 			Str("folder", evt.Folder).
 			Str("ig_inbox_folder", evt.IGInboxFolder).
@@ -311,7 +385,11 @@ func (ic *IGClient) handleDelta(ctx context.Context, d *slidetypes.Delta) (retEr
 	ic.noteDeltaActivity(d)
 
 	portalKey, didResync, err := ic.ensurePortal(ctx, d.ThreadIGID, allowCreate, fmt.Sprintf("delta %s", d.TypeName))
-	if err != nil {
+	if errors.Is(err, httpclient.ErrRateLimited) {
+		log.Warn().Err(err).Msg("Failed to get info for missing thread, will retry later")
+		go ic.resyncMissingThread(d.ThreadIGID, ic.getAndResyncThread)
+		return nil
+	} else if err != nil {
 		return fmt.Errorf("failed to ensure portal for thread %s: %w", d.ThreadIGID, err)
 	} else if portalKey.IsEmpty() {
 		log.Warn().Msg("Ignoring event with no portal")
@@ -321,6 +399,7 @@ func (ic *IGClient) handleDelta(ctx context.Context, d *slidetypes.Delta) (retEr
 	var res bridgev2.EventHandlingResult
 	switch evt := d.Data.(type) {
 	case *slidetypes.NewMessageEvent:
+		ic.checkWebPushStale(portalKey, evt.Message)
 		res = ic.handleMessage(portalKey, evt.Message)
 	case *slidetypes.AdminMessageEvent:
 		res = ic.handleMessage(portalKey, evt.Message)
@@ -387,7 +466,7 @@ func (ic *IGClient) makeMessageEventMeta(portalKey networkid.PortalKey, msg *sli
 	return simplevent.EventMeta{
 		Type:         evtType,
 		PortalKey:    portalKey,
-		Sender:       ic.makeEventSender(msg.SenderFBID),
+		Sender:       ic.makeMessageSender(msg),
 		CreatePortal: true,
 		Timestamp:    msg.TimestampMS.Time,
 		StreamOrder:  msg.TimestampMS.UnixMilli(),
@@ -395,9 +474,13 @@ func (ic *IGClient) makeMessageEventMeta(portalKey networkid.PortalKey, msg *sli
 }
 
 func (ic *IGClient) handleMessage(portalKey networkid.PortalKey, msg *slidetypes.Message) bridgev2.EventHandlingResult {
-	msgID := metaid.MakeFBMessageID(msg.ID)
 	ic.updateGhostFromEvent(msg.Sender)
-	return ic.UserLogin.QueueRemoteEvent(&simplevent.Message[*slidetypes.Message]{
+	return ic.UserLogin.QueueRemoteEvent(ic.wrapMessage(portalKey, msg))
+}
+
+func (ic *IGClient) wrapMessage(portalKey networkid.PortalKey, msg *slidetypes.Message) *simplevent.Message[*slidetypes.Message] {
+	msgID := metaid.MakeFBMessageID(msg.ID)
+	evt := &simplevent.Message[*slidetypes.Message]{
 		EventMeta: ic.makeMessageEventMeta(portalKey, msg, bridgev2.RemoteEventMessage),
 		//TransactionID: msg.OfflineThreadingID,
 		Data: msg,
@@ -405,7 +488,11 @@ func (ic *IGClient) handleMessage(portalKey networkid.PortalKey, msg *slidetypes
 		ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data *slidetypes.Message) (*bridgev2.ConvertedMessage, error) {
 			return ic.Main.MsgConv.ToMatrix(ctx, portal, ic.Client, ic.UserLogin, intent, msgID, data, ic.Main.Config.DisableXMAAlways), ctx.Err()
 		},
-	})
+	}
+	if msg.IGItemID != "" {
+		evt.TransactionID = networkid.TransactionID(msg.OfflineThreadingID)
+	}
+	return evt
 }
 
 func (ic *IGClient) updateGhostFromEvent(sender *slidetypes.MessageSender) {
@@ -450,6 +537,12 @@ func (ic *IGClient) handleEdit(portalKey networkid.PortalKey, evt *slidetypes.Ed
 					Int("existing_count", len(existing)).
 					Msg("Multiple existing messages found for edit event, using the first one")
 			}
+			if evt.EditCount > 0 {
+				if existing[0].EditCount >= evt.EditCount {
+					return nil, bridgev2.ErrIgnoringRemoteEvent
+				}
+				existing[0].EditCount = evt.EditCount
+			}
 			return &bridgev2.ConvertedEdit{
 				ModifiedParts: []*bridgev2.ConvertedEditPart{{
 					Part:    existing[0],
@@ -462,11 +555,13 @@ func (ic *IGClient) handleEdit(portalKey networkid.PortalKey, evt *slidetypes.Ed
 }
 
 func (ic *IGClient) handleReaction(ctx context.Context, portalKey networkid.PortalKey, evt *slidetypes.CreateReactionEvent) bridgev2.EventHandlingResult {
-	err := ic.Main.DB.PutIGReaction(ctx, portalKey, evt.MessageID, evt.Reaction.SenderFBID, evt.Reaction.LogMessageID)
-	if err != nil {
-		return bridgev2.EventHandlingResultFailed.WithError(fmt.Errorf("failed to store reaction mapping in db: %w", err))
+	if evt.Reaction.LogMessageID != "" {
+		err := ic.Main.DB.PutIGReaction(ctx, portalKey, evt.MessageID, evt.Reaction.SenderFBID, evt.Reaction.LogMessageID)
+		if err != nil {
+			return bridgev2.EventHandlingResultFailed.WithError(fmt.Errorf("failed to store reaction mapping in db: %w", err))
+		}
 	}
-	return ic.UserLogin.QueueRemoteEvent(&simplevent.Reaction{
+	reaction := &simplevent.Reaction{
 		EventMeta: simplevent.EventMeta{
 			Type:        bridgev2.RemoteEventReaction,
 			PortalKey:   portalKey,
@@ -476,7 +571,41 @@ func (ic *IGClient) handleReaction(ctx context.Context, portalKey networkid.Port
 		},
 		TargetMessage: metaid.MakeFBMessageID(evt.MessageID),
 		Emoji:         evt.Reaction.Reaction,
-	})
+	}
+	targetPart, err := ic.getReactionTargetPart(ctx, portalKey, reaction.TargetMessage, reaction.Sender.Sender)
+	if err != nil {
+		return bridgev2.EventHandlingResultFailed.WithError(fmt.Errorf("failed to get reaction target part from db: %w", err))
+	} else if targetPart != nil {
+		return ic.UserLogin.QueueRemoteEvent(&partReaction{Reaction: reaction, TargetPart: *targetPart})
+	}
+	return ic.UserLogin.QueueRemoteEvent(reaction)
+}
+
+func (ic *IGClient) getReactionTargetPart(ctx context.Context, portalKey networkid.PortalKey, messageID networkid.MessageID, sender networkid.UserID) (*networkid.PartID, error) {
+	existing, err := ic.Main.Bridge.DB.Reaction.GetByIDWithoutMessagePart(ctx, portalKey.Receiver, messageID, sender, "")
+	if err != nil {
+		return nil, err
+	} else if existing != nil {
+		return &existing.MessagePartID, nil
+	}
+	textPart, err := ic.Main.Bridge.DB.Message.GetPartByID(ctx, portalKey.Receiver, messageID, igconv.XMATextBodyPartID)
+	if err != nil {
+		return nil, err
+	} else if textPart != nil {
+		return &textPart.PartID, nil
+	}
+	return nil, nil
+}
+
+type partReaction struct {
+	*simplevent.Reaction
+	TargetPart networkid.PartID
+}
+
+var _ bridgev2.RemoteEventWithTargetPart = (*partReaction)(nil)
+
+func (evt *partReaction) GetTargetMessagePart() networkid.PartID {
+	return evt.TargetPart
 }
 
 func (ic *IGClient) handleReactionDelete(ctx context.Context, portalKey networkid.PortalKey, evt *slidetypes.DeleteReactionEvent) bridgev2.EventHandlingResult {
@@ -532,7 +661,7 @@ func (ic *IGClient) handleThreadFolder(portalKey networkid.PortalKey, folder str
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatInfoChange,
 			PortalKey:    portalKey,
-			CreatePortal: !isRequest,
+			CreatePortal: !isRequest && folder != "OTHER",
 		},
 		ChatInfoChange: &bridgev2.ChatInfoChange{
 			ChatInfo: &bridgev2.ChatInfo{MessageRequest: &isRequest},

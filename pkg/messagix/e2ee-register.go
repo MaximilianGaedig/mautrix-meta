@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,6 +38,8 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
 )
+
+var ErrICDCUnauthorized = errors.New("unexpected status code 401")
 
 type ICDCRegisterResponse struct {
 	ICDCSuccess bool   `json:"icdc_success"` // not always present?
@@ -81,6 +84,8 @@ func (c *Client) doE2EERequest(ctx context.Context, endpoint string, body url.Va
 	logEvt.Msg("ICDC response")
 	if err != nil {
 		return fmt.Errorf("failed to read response body: %w", err)
+	} else if resp.StatusCode == http.StatusUnauthorized {
+		return ErrICDCUnauthorized
 	} else if resp.StatusCode >= 300 || resp.StatusCode < 200 {
 		return fmt.Errorf("unexpected status code %d", resp.StatusCode)
 	} else if err = json.Unmarshal(respBody, into); err != nil {

@@ -96,7 +96,7 @@ func (m *MetaConnector) liveKitFocus(ctx context.Context) (*rtcTransport, error)
 	if !ok {
 		return nil, errors.New("bot intent isn't an appservice intent")
 	}
-	focus, err := discoverRTCTransport(ctx, bot.Matrix.Client, m.Bridge.Matrix.ServerName())
+	focus, err := discoverRTCTransport(ctx, bot.Matrix().Client, m.Bridge.Matrix.ServerName())
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (m *MetaConnector) ensureCallPowerLevel(ctx context.Context, roomID id.Room
 		return errors.New("bot intent isn't an appservice intent")
 	}
 	var pl event.PowerLevelsEventContent
-	if err := bot.Matrix.StateEvent(ctx, roomID, event.StatePowerLevels, "", &pl); err != nil {
+	if err := bot.Matrix().StateEvent(ctx, roomID, event.StatePowerLevels, "", &pl); err != nil {
 		return fmt.Errorf("get power levels: %w", err)
 	}
 	if pl.GetEventLevel(evtCallMember) <= pl.UsersDefault {
@@ -187,7 +187,7 @@ func (m *MetaConnector) ensureCallPowerLevel(ctx context.Context, roomID id.Room
 		pl.Events = map[string]int{}
 	}
 	pl.Events[evtCallMember.Type] = pl.UsersDefault
-	if _, err := bot.Matrix.SendStateEvent(ctx, roomID, event.StatePowerLevels, "", &pl); err != nil {
+	if _, err := bot.Matrix().SendStateEvent(ctx, roomID, event.StatePowerLevels, "", &pl); err != nil {
 		return fmt.Errorf("set power levels: %w", err)
 	}
 	return nil
@@ -222,7 +222,7 @@ func (s *callSession) ghostClient() (*mautrix.Client, error) {
 	if !ok {
 		return nil, errors.New("ghost intent isn't an appservice intent")
 	}
-	return gi.Matrix.Client, nil
+	return gi.Matrix().Client, nil
 }
 
 // joinRTC joins the room's LiveKit call as the ghost.

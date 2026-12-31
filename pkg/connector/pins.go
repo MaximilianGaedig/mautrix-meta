@@ -75,7 +75,7 @@ func (m *MetaClient) handlePins(tk handlerParams, tp *threadPins) bridgev2.Remot
 		Any("pin_changes", tp.Info.PinChanges).
 		Any("pinned_messages", tp.Info.PinnedMessages).
 		Msg("Received pinned messages")
-	return m.wrapChatInfoChange(tk.ID, 0, tk.Type, &bridgev2.ChatInfoChange{ChatInfo: tp.Info}, "pins")
+	return m.wrapChatInfoChange(tk.ID, 0, 0, tk.Type, &bridgev2.ChatInfoChange{ChatInfo: tp.Info}, "pins")
 }
 
 func (m *MetaClient) HandleMatrixPin(ctx context.Context, msg *bridgev2.MatrixPin) error {

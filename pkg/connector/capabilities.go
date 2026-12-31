@@ -18,7 +18,7 @@ package connector
 
 import (
 	"context"
-	"time"
+	"sync"
 
 	"go.mau.fi/util/ffmpeg"
 	"go.mau.fi/util/jsontime"
@@ -29,6 +29,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
+	"go.mau.fi/mautrix-meta/pkg/msgconv/mediadl"
 )
 
 var metaGeneralCaps = &bridgev2.NetworkGeneralCapabilities{
@@ -36,6 +37,7 @@ var metaGeneralCaps = &bridgev2.NetworkGeneralCapabilities{
 	AggressiveUpdateInfo: false,
 	ImplicitReadReceipts: true,
 	Provisioning: bridgev2.ProvisioningCapabilities{
+		ImagePackImport: true,
 		ResolveIdentifier: bridgev2.ResolveIdentifierCapabilities{
 			CreateDM: true,
 			Search:   true,
@@ -54,13 +56,12 @@ func (m *MetaConnector) GetCapabilities() *bridgev2.NetworkGeneralCapabilities {
 }
 
 func (m *MetaConnector) GetBridgeInfoVersion() (info, caps int) {
-	return 1, 21
+	return 1, 25
 }
 
 const MaxTextLength = 20000
 const MaxFileSize = 25 * 1000 * 1000
 const MaxFileSizeWithE2E = 100 * 1000 * 1000
-const MaxImageSize = 8 * 1000 * 1000
 
 func supportedIfFFmpeg() event.CapabilitySupportLevel {
 	if ffmpeg.Supported() {
@@ -70,136 +71,124 @@ func supportedIfFFmpeg() event.CapabilitySupportLevel {
 }
 
 func capID() string {
-	base := "fi.mau.meta.capabilities.2026_10_23"
+	base := "fi.mau.meta.capabilities.2026_12_31"
 	if ffmpeg.Supported() {
 		return base + "+ffmpeg"
 	}
 	return base
 }
 
-var metaCaps = &event.RoomFeatures{
-	ID: capID(),
-	Formatting: event.FormattingFeatureMap{
-		event.FmtUserLink:      event.CapLevelFullySupported,
-		event.FmtCodeBlock:     event.CapLevelFullySupported,
-		event.FmtInlineCode:    event.CapLevelFullySupported,
-		event.FmtBold:          event.CapLevelFullySupported,
-		event.FmtItalic:        event.CapLevelFullySupported,
-		event.FmtStrikethrough: event.CapLevelFullySupported,
-		event.FmtBlockquote:    event.CapLevelFullySupported,
-	},
-	File: event.FileFeatureMap{
-		event.MsgImage: {
-			MimeTypes: map[string]event.CapabilitySupportLevel{
-				"image/jpeg": event.CapLevelFullySupported,
-				"image/png":  event.CapLevelFullySupported,
-				"image/gif":  event.CapLevelFullySupported,
-				"image/webp": event.CapLevelFullySupported,
-			},
-			Caption:          event.CapLevelFullySupported,
-			MaxCaptionLength: MaxTextLength,
-			MaxSize:          MaxImageSize,
-		},
-		event.MsgVideo: {
-			MimeTypes: map[string]event.CapabilitySupportLevel{
-				"video/mp4":       event.CapLevelFullySupported,
-				"video/quicktime": event.CapLevelFullySupported,
-				"video/webm":      event.CapLevelFullySupported,
-				"video/ogg":       event.CapLevelFullySupported,
-			},
-			Caption:          event.CapLevelFullySupported,
-			MaxCaptionLength: MaxTextLength,
-			MaxSize:          MaxFileSize,
-		},
-		event.MsgAudio: {
-			MimeTypes: map[string]event.CapabilitySupportLevel{
-				"audio/mpeg": event.CapLevelFullySupported,
-				"audio/mp4":  event.CapLevelFullySupported,
-				"audio/wav":  event.CapLevelFullySupported,
-			},
-			Caption: event.CapLevelDropped,
-			MaxSize: MaxFileSize,
-		},
-		event.MsgFile: {
-			MimeTypes: map[string]event.CapabilitySupportLevel{
-				"*/*": event.CapLevelFullySupported,
-			},
-			Caption:          event.CapLevelFullySupported,
-			MaxCaptionLength: MaxTextLength,
-			MaxSize:          MaxFileSize,
-		},
-		event.CapMsgGIF: {
-			MimeTypes: map[string]event.CapabilitySupportLevel{
-				"image/gif": event.CapLevelFullySupported,
-			},
-			Caption:          event.CapLevelDropped,
-			MaxCaptionLength: MaxTextLength,
-			MaxSize:          MaxImageSize,
-		},
-		event.CapMsgSticker: {
-			MimeTypes: map[string]event.CapabilitySupportLevel{
-				"image/png":  event.CapLevelFullySupported,
-				"image/webp": event.CapLevelFullySupported,
-				// Animated stickers from other networks (Telegram's video stickers, GIFs) are
-				// converted to animated WebP, the format Messenger's stickers use.
-				"video/webm": supportedIfFFmpeg(),
-				"video/mp4":  supportedIfFFmpeg(),
-				"image/gif":  supportedIfFFmpeg(),
-			},
-			Caption: event.CapLevelDropped,
-			MaxSize: MaxImageSize,
-		},
-		event.CapMsgVoice: {
-			MimeTypes: map[string]event.CapabilitySupportLevel{
-				"audio/mp4": event.CapLevelFullySupported,
-				"audio/ogg": supportedIfFFmpeg(),
-			},
-			Caption: event.CapLevelDropped,
-			MaxSize: MaxFileSize,
-		},
-	},
-	MaxTextLength:       MaxTextLength,
-	Reply:               event.CapLevelFullySupported,
-	Edit:                event.CapLevelFullySupported,
-	EditMaxCount:        5,
-	EditMaxAge:          ptr.Ptr(jsontime.S(15 * time.Minute)),
-	Delete:              event.CapLevelFullySupported,
-	DeleteForMe:         false,
-	Reaction:            event.CapLevelFullySupported,
-	ReactionCount:       1,
-	TypingNotifications: true,
-	MessageRequest: &event.MessageRequestFeatures{
-		AcceptWithButton: event.CapLevelFullySupported,
-	},
-	// Neither network has a way of sharing a location, so the place is sent as text with a link to a map.
-	LocationMessage: event.CapLevelPartialSupport,
-	DeleteChat:      true,
-	// Encrypted chats take this back below, see HandleMarkedUnread.
-	MarkAsUnread: true,
-}
-
-// withPolls says that a room takes part in Messenger polls. Votes go both ways, but a poll can only
-// be closed on Messenger: bridgev2 doesn't pass Matrix poll ends to the network. Messenger polls
-// are always public and allow any number of choices.
-func withPolls(features *event.RoomFeatures) *event.RoomFeatures {
-	clone := features.Clone()
-	clone.ID += "+polls"
-	clone.Poll = event.CapLevelFullySupported
-	clone.PollEnd = event.CapLevelRejected
-	clone.PollHiddenVotes = event.CapLevelRejected
-	clone.PollDuplicateOptions = event.CapLevelRejected
-	return clone
-}
-
+var metaCaps *event.RoomFeatures
 var metaCapsWithThreads *event.RoomFeatures
 var metaCapsWithE2E *event.RoomFeatures
 var metaCapsWithE2EGroup *event.RoomFeatures
 var metaCapsGroup *event.RoomFeatures
-var metaCapsPolls *event.RoomFeatures
-var metaCapsGroupPolls *event.RoomFeatures
-var metaCapsWithThreadsPolls *event.RoomFeatures
+var initCapsOnce sync.Once
 
-func init() {
+func initCaps() {
+	metaCaps = &event.RoomFeatures{
+		ID: capID(),
+		Formatting: event.FormattingFeatureMap{
+			event.FmtUserLink:      event.CapLevelFullySupported,
+			event.FmtCodeBlock:     event.CapLevelFullySupported,
+			event.FmtInlineCode:    event.CapLevelFullySupported,
+			event.FmtBold:          event.CapLevelFullySupported,
+			event.FmtItalic:        event.CapLevelFullySupported,
+			event.FmtStrikethrough: event.CapLevelFullySupported,
+			event.FmtBlockquote:    event.CapLevelFullySupported,
+		},
+		File: event.FileFeatureMap{
+			event.MsgImage: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/jpeg": event.CapLevelFullySupported,
+					"image/png":  event.CapLevelFullySupported,
+					"image/gif":  event.CapLevelFullySupported,
+					"image/webp": event.CapLevelFullySupported,
+				},
+				Caption:          event.CapLevelFullySupported,
+				MaxCaptionLength: MaxTextLength,
+				MaxSize:          MaxFileSize,
+			},
+			event.MsgVideo: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"video/mp4":       event.CapLevelFullySupported,
+					"video/quicktime": event.CapLevelFullySupported,
+					"video/webm":      event.CapLevelFullySupported,
+					"video/ogg":       event.CapLevelFullySupported,
+				},
+				Caption:          event.CapLevelFullySupported,
+				MaxCaptionLength: MaxTextLength,
+				MaxSize:          MaxFileSize,
+			},
+			event.MsgAudio: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"audio/mpeg": event.CapLevelFullySupported,
+					"audio/mp4":  event.CapLevelFullySupported,
+					"audio/wav":  event.CapLevelFullySupported,
+				},
+				Caption: event.CapLevelDropped,
+				MaxSize: MaxFileSize,
+			},
+			event.MsgFile: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"*/*": event.CapLevelFullySupported,
+				},
+				Caption:          event.CapLevelFullySupported,
+				MaxCaptionLength: MaxTextLength,
+				MaxSize:          MaxFileSize,
+			},
+			event.CapMsgGIF: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/gif": event.CapLevelFullySupported,
+				},
+				Caption:          event.CapLevelDropped,
+				MaxCaptionLength: MaxTextLength,
+				MaxSize:          MaxFileSize,
+				MaxWidth:         mediadl.MaxGIFDimension,
+				MaxHeight:        mediadl.MaxGIFDimension,
+			},
+			event.CapMsgSticker: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"image/png":  event.CapLevelFullySupported,
+					"image/webp": event.CapLevelFullySupported,
+					// Animated stickers from other networks (Telegram's video stickers, GIFs) are
+					// converted to animated WebP, the format Messenger's stickers use.
+					"video/webm": supportedIfFFmpeg(),
+					"video/mp4":  supportedIfFFmpeg(),
+					"image/gif":  supportedIfFFmpeg(),
+				},
+				Caption: event.CapLevelDropped,
+				MaxSize: MaxFileSize,
+			},
+			event.CapMsgVoice: {
+				MimeTypes: map[string]event.CapabilitySupportLevel{
+					"audio/mp4": event.CapLevelFullySupported,
+					"audio/ogg": supportedIfFFmpeg(),
+				},
+				Caption: event.CapLevelDropped,
+				MaxSize: MaxFileSize,
+			},
+		},
+		MaxTextLength:       MaxTextLength,
+		Reply:               event.CapLevelFullySupported,
+		Edit:                event.CapLevelFullySupported,
+		EditMaxCount:        5,
+		EditMaxAge:          ptr.Ptr(jsontime.S(EditMaxAge)),
+		Delete:              event.CapLevelFullySupported,
+		DeleteForMe:         false,
+		Reaction:            event.CapLevelFullySupported,
+		ReactionCount:       1,
+		TypingNotifications: true,
+		MessageRequest: &event.MessageRequestFeatures{
+			AcceptWithButton: event.CapLevelFullySupported,
+		},
+		// Neither network has a way of sharing a location, so the place is sent as text with a link to a map.
+		LocationMessage: event.CapLevelPartialSupport,
+		DeleteChat:      true,
+		// Encrypted chats take this back below, see HandleMarkedUnread.
+		MarkAsUnread: true,
+	}
+
 	metaCapsWithThreads = metaCaps.Clone()
 	metaCapsWithThreads.ID += "+communitygroup"
 	metaCapsWithThreads.Thread = event.CapLevelFullySupported
@@ -226,6 +215,7 @@ func init() {
 	metaCapsWithE2EGroup.MemberActions = map[event.MemberAction]event.CapabilitySupportLevel{
 		event.MemberActionInvite: event.CapLevelFullySupported,
 		event.MemberActionKick:   event.CapLevelFullySupported,
+		event.MemberActionLeave:  event.CapLevelFullySupported,
 	}
 
 	metaCapsGroup = metaCaps.Clone()
@@ -235,22 +225,22 @@ func init() {
 		event.StateRoomAvatar.Type: {Level: event.CapLevelFullySupported},
 	}
 	metaCapsGroup.MemberActions = metaCapsWithE2EGroup.MemberActions.Clone()
+	for _, caps := range []*event.RoomFeatures{metaCapsGroup, metaCapsWithThreads} {
+		caps.Poll = event.CapLevelPartialSupport
+		caps.PollEnd = event.CapLevelUnsupported
+		caps.PollHiddenVotes = event.CapLevelUnsupported
+		caps.PollDuplicateOptions = event.CapLevelUnsupported
+		caps.PollMultipleChoiceOnly = true
+		caps.PollOptionMaxLength = 140
+	}
 
 	metaCaps.BlockUser = true
-
-	// Polls are a Messenger feature, and don't work in encrypted chats, which have no poll task.
-	metaCapsPolls = withPolls(metaCaps)
-	metaCapsGroupPolls = withPolls(metaCapsGroup)
-	metaCapsWithThreadsPolls = withPolls(metaCapsWithThreads)
+	metaCapsWithE2E.BlockUser = true
 }
 
 func (m *MetaClient) GetCapabilities(ctx context.Context, portal *bridgev2.Portal) *event.RoomFeatures {
-	polls := !m.LoginMeta.Platform.IsInstagram()
 	switch portal.Metadata.(*metaid.PortalMetadata).ThreadType {
 	case table.COMMUNITY_GROUP:
-		if polls {
-			return metaCapsWithThreadsPolls
-		}
 		return metaCapsWithThreads
 	case table.ENCRYPTED_OVER_WA_ONE_TO_ONE:
 		return metaCapsWithE2E
@@ -258,13 +248,7 @@ func (m *MetaClient) GetCapabilities(ctx context.Context, portal *bridgev2.Porta
 		return metaCapsWithE2EGroup
 	}
 	if portal.RoomType == database.RoomTypeDM {
-		if polls {
-			return metaCapsPolls
-		}
 		return metaCaps
-	}
-	if polls {
-		return metaCapsGroupPolls
 	}
 	return metaCapsGroup
 }

@@ -341,7 +341,7 @@ func ghostClient(api bridgev2.MatrixAPI) (*mautrix.Client, error) {
 	if !ok {
 		return nil, errors.New("ghost intent isn't an appservice intent")
 	}
-	return gi.Matrix.Client, nil
+	return gi.Matrix().Client, nil
 }
 
 // joinRTC puts a participant's ghost into the room's LiveKit call with a call.member. The first one

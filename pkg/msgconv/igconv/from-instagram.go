@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/rs/zerolog"
@@ -41,6 +42,8 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/msgconv/mediadl"
 	"go.mau.fi/mautrix-meta/pkg/msgconv/textfmt"
 )
+
+const XMATextBodyPartID networkid.PartID = "xma-text-body"
 
 func (mc *MessageConverter) getBasicUserInfo(ctx context.Context, user networkid.UserID) (id.UserID, string, error) {
 	ghost, err := mc.Bridge.GetGhostByID(ctx, user)
@@ -85,9 +88,11 @@ func (mc *MessageConverter) ToMatrix(
 	switch content := msg.Content.Content.(type) {
 	case *slidetypes.MessageContentText:
 		cm.Parts = append(cm.Parts, mc.wrapText(ctx, content.TextBody, msg.Mentions))
+	case *slidetypes.MessageContentPoll:
+		cm.Parts = append(cm.Parts, convertPollStart(msg, content))
 	case *slidetypes.MessageContentAdminText:
 		adminText := mc.wrapAdminText(content.TextFragments, msg.IGDSnippet)
-		mc.mutateWrappedAdminText(adminText, msg)
+		mc.mutateWrappedAdminText(ctx, adminText, msg, content)
 		cm.Parts = append(cm.Parts, adminText)
 	case *slidetypes.MessageContentImage:
 		for i, att := range content.Attachments {
@@ -99,8 +104,24 @@ func (mc *MessageConverter) ToMatrix(
 		}
 	case *slidetypes.MessageContentAudio:
 		for i, att := range content.AudioAttachments {
+			if att.AttachmentCDNURL == "" && att.IGFallbackURL != "" {
+				var err error
+				if att.AttachmentCDNURL, err = client.FetchMediaFallback(ctx, att.IGFallbackURL); err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch audio through its fallback URL")
+				}
+			}
 			cm.Parts = append(cm.Parts, mc.wrapMedia(ctx, "audio", i, mc.audioReuploadParams(att)))
 		}
+	case *slidetypes.MessageContentFile:
+		if att := content.Attachment; att.AttachmentCDNURL == "" && att.IGFallbackURL != "" {
+			var err error
+			if att.AttachmentCDNURL, err = client.FetchMediaFallback(ctx, att.IGFallbackURL); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to fetch file through its fallback URL")
+			}
+		}
+		params := mc.attachmentReuploadParams(content.Attachment, table.AttachmentTypeFile)
+		params.FileName = content.FileName
+		cm.Parts = append(cm.Parts, mc.wrapMedia(ctx, "file", 0, params))
 	case *slidetypes.MessageContentMultiMedia:
 		for i, att := range content.Attachments {
 			cm.Parts = append(cm.Parts, mc.wrapMedia(ctx, "multimedia", i, mc.attachmentReuploadParams(att, table.AttachmentTypeNone)))
@@ -113,13 +134,13 @@ func (mc *MessageConverter) ToMatrix(
 		if (content.Attachment == nil || mc.DisableViewOnce) && content.ViewMode.ViewType() != "" {
 			cm.Parts = append(cm.Parts, mc.makeViewOnceError("image", content.ViewMode.ViewType()))
 		} else {
-			cm.Parts = append(cm.Parts, mc.wrapMedia(ctx, "raven image", 0, mc.attachmentReuploadParams(content.Attachment, table.AttachmentTypeImage)))
+			cm.Parts = append(cm.Parts, mc.viewLimited(mc.wrapMedia(ctx, "raven image", 0, mc.attachmentReuploadParams(content.Attachment, table.AttachmentTypeImage)), msg, content.ViewMode))
 		}
 	case *slidetypes.MessageContentRavenVideo:
 		if (content.Attachment == nil || mc.DisableViewOnce) && content.ViewMode.ViewType() != "" {
 			cm.Parts = append(cm.Parts, mc.makeViewOnceError("video", content.ViewMode.ViewType()))
 		} else {
-			cm.Parts = append(cm.Parts, mc.wrapMedia(ctx, "raven video", 0, mc.attachmentReuploadParams(content.Attachment, table.AttachmentTypeVideo)))
+			cm.Parts = append(cm.Parts, mc.viewLimited(mc.wrapMedia(ctx, "raven video", 0, mc.attachmentReuploadParams(content.Attachment, table.AttachmentTypeVideo)), msg, content.ViewMode))
 		}
 	case *slidetypes.MessageContentSticker:
 		cm.Parts = append(cm.Parts, mc.wrapMedia(ctx, "sticker", 0, mc.stickerReuploadParams(content)))
@@ -151,7 +172,7 @@ func (mc *MessageConverter) ToMatrix(
 			cm.Parts = append(cm.Parts, xmaPart)
 			if content.XMATextBody != "" {
 				textPart := mc.wrapText(ctx, content.XMATextBody, msg.Mentions)
-				textPart.ID = "xma-text-body"
+				textPart.ID = XMATextBodyPartID
 				cm.Parts = append(cm.Parts, textPart)
 			}
 		} else {
@@ -174,11 +195,39 @@ func (mc *MessageConverter) ToMatrix(
 	if msg.IGDIsForwarded {
 		textfmt.MarkForwarded(cm.Parts)
 	}
+	if msg.IGItemID != "" {
+		for _, part := range cm.Parts {
+			if part.DBMetadata == nil {
+				part.DBMetadata = &metaid.MessageMetadata{}
+			}
+			partMeta := part.DBMetadata.(*metaid.MessageMetadata)
+			partMeta.IGItemID = msg.IGItemID
+			partMeta.IGClientContext = msg.OfflineThreadingID
+			partMeta.IGItemType = msg.IGItemType
+		}
+	}
 	return cm
 }
 
 func (mc *MessageConverter) MetaToMatrixText(ctx context.Context, text string, mentions slidetypes.MentionList) *event.MessageEventContent {
 	return textfmt.MetaToMatrixText(ctx, text, mentions.ToSocket(), mc.getBasicUserInfo)
+}
+
+func (mc *MessageConverter) viewLimited(part *bridgev2.ConvertedMessagePart, msg *slidetypes.Message, mode slidetypes.RavenViewMode) *bridgev2.ConvertedMessagePart {
+	if !mc.Bridge.Config.ViewLimitedMedia || msg.IGItemID == "" || mode.ViewType() == "" ||
+		(part.Content.MsgType != event.MsgImage && part.Content.MsgType != event.MsgVideo) {
+		return part
+	}
+	limit := 1
+	if mode == slidetypes.RavenViewModeViewTwice {
+		limit = 2
+	}
+	part.Content.BeeperViewLimited = &event.BeeperViewLimitedMedia{Type: "count", Count: limit}
+	if part.DBMetadata == nil {
+		part.DBMetadata = &metaid.MessageMetadata{}
+	}
+	part.DBMetadata.(*metaid.MessageMetadata).ViewLimit = limit
+	return part
 }
 
 func (mc *MessageConverter) makeViewOnceError(mediaType, viewed string) *bridgev2.ConvertedMessagePart {
@@ -199,12 +248,20 @@ func (mc *MessageConverter) wrapText(ctx context.Context, text string, mentions 
 	}
 }
 
-func (mc *MessageConverter) mutateWrappedAdminText(part *bridgev2.ConvertedMessagePart, msg *slidetypes.Message) {
+func (mc *MessageConverter) mutateWrappedAdminText(ctx context.Context, part *bridgev2.ConvertedMessagePart, msg *slidetypes.Message, content *slidetypes.MessageContentAdminText) {
 	switch msg.ContentType {
-	case "IG_VIDEO_CALL_XMAT":
+	case "IG_VIDEO_CALL_XMAT", "GROUP_POLL_XMAT":
 		// TODO include call metadata if possible
 	default:
 		part.DontBridge = true
+		zerolog.Ctx(ctx).Debug().
+			Str("content_type", msg.ContentType).
+			Bool("reaction_action_log", content.IsReactionActionLog).
+			Int("fragment_count", len(content.TextFragments)).
+			Bool("has_link", slices.ContainsFunc(content.TextFragments, func(f slidetypes.TextFragment) bool {
+				return f.LinkFragment != nil
+			})).
+			Msg("Not bridging admin text")
 	}
 }
 
@@ -238,19 +295,20 @@ func (mc *MessageConverter) wrapAdminText(fragments []slidetypes.TextFragment, s
 }
 
 func (mc *MessageConverter) wrapLinkPreview(ctx context.Context, xma *slidetypes.XMAContent) (*event.BeeperLinkPreview, any, error) {
-	if xma == nil {
+	if xma == nil || xma.TargetURL == "" {
 		return nil, nil, nil
 	}
-	realURL := xma.TargetURL
 	parsedURL, err := url.Parse(xma.TargetURL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse XMA target URL: %w", err)
 	}
-	if parsedURL.Host == "l.facebook.com" {
-		realURL = parsedURL.Query().Get("u")
+	parsedURL = unwrapLinkShim(parsedURL)
+	if (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return nil, nil, nil
 	}
+	realURL := parsedURL.String()
 	img := cmp.Or(xma.PreviewImage, xma.XMAPreviewImage)
-	if img == nil {
+	if img == nil || img.URL == "" {
 		return &event.BeeperLinkPreview{
 			LinkPreview: event.LinkPreview{
 				CanonicalURL: realURL,
@@ -295,8 +353,13 @@ func (mc *MessageConverter) wrapMedia(
 	index int,
 	params mediadl.ReuploadParams,
 ) *bridgev2.ConvertedMessagePart {
+	partID := networkid.PartID(fmt.Sprintf("%s-%d", strings.ReplaceAll(typeName, " ", ""), index))
+	if index == 0 {
+		partID = ""
+	}
 	if params.URL == "" {
 		return &bridgev2.ConvertedMessagePart{
+			ID:   partID,
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgNotice,
@@ -310,17 +373,14 @@ func (mc *MessageConverter) wrapMedia(
 		params.RefreshMeta = &mediadl.MediaRefreshMeta{}
 	}
 	params.RefreshMeta.PartIndex = index
-
-	partID := networkid.PartID(fmt.Sprintf("%s-%d", strings.ReplaceAll(typeName, " ", ""), index))
-	if index == 0 {
-		partID = ""
-	}
 	ctx = context.WithValue(ctx, mediadl.ContextKeyPartID, partID)
 
 	res, err := mediadl.ReuploadFileToMatrix(ctx, params)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to reupload attachment")
-		return errorToNotice(err, typeName, params)
+		notice := errorToNotice(err, typeName, params)
+		notice.ID = partID
+		return notice
 	}
 	res.ID = partID
 	return res
@@ -335,7 +395,7 @@ func (mc *MessageConverter) attachmentReuploadParams(att *slidetypes.Attachment,
 		URL:            cmp.Or(att.AttachmentCDNURL, att.PreviewCDNURL),
 		PreviewWidth:   att.PreviewWidth,
 		PreviewHeight:  att.PreviewHeight,
-		RefreshMeta:    &mediadl.MediaRefreshMeta{AttachmentFBID: att.AttachmentFBID},
+		RefreshMeta:    &mediadl.MediaRefreshMeta{AttachmentFBID: att.AttachmentFBID, FallbackURL: att.IGFallbackURL},
 	}
 }
 
@@ -347,7 +407,7 @@ func (mc *MessageConverter) audioReuploadParams(att *slidetypes.AudioAttachment)
 		AttachmentType: table.AttachmentTypeAudio,
 		URL:            att.AttachmentCDNURL,
 		Duration:       att.PlayableDurationMS,
-		RefreshMeta:    &mediadl.MediaRefreshMeta{AttachmentFBID: att.AttachmentFBID},
+		RefreshMeta:    &mediadl.MediaRefreshMeta{AttachmentFBID: att.AttachmentFBID, FallbackURL: att.IGFallbackURL},
 	}
 }
 

@@ -68,7 +68,7 @@ func (m *MetaClient) handleFolderMove(tk handlerParams, archived bool, changeTyp
 		}
 		return nil
 	}
-	return m.wrapChatInfoChange(tk.ID, 0, tk.Type, &bridgev2.ChatInfoChange{
+	return m.wrapChatInfoChange(tk.ID, 0, 0, tk.Type, &bridgev2.ChatInfoChange{
 		ChatInfo: &bridgev2.ChatInfo{UserLocal: local},
 	}, changeType)
 }

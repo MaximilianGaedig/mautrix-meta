@@ -1,11 +1,14 @@
 package bloks
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/util/l10n"
 	"maunium.net/go/mautrix/bridgev2"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/loginerrors"
@@ -26,16 +29,20 @@ type browserPlatformProfile struct {
 	isInstagram bool
 
 	serviceName             string
+	autofillDomain          string
 	stepIDPrefix            string
 	initialState            BrowserState
-	credentialsInstruction  string
-	loginRejected           string
-	accountSelection        string
-	codeFieldName           string
-	codeInstruction         string
-	smsInstruction          string
-	contactPointInstruction string
-	whatsAppInstruction     string
+	credentialsInstruction  instructionTemplates
+	passwordInstruction     instructionTemplates
+	loginRejected           l10n.Message
+	accountSelection        *l10n.Template
+	captchaInstruction      *l10n.Template
+	dialogInstruction       *l10n.Template
+	codeFieldName           *l10n.Template
+	codeInstruction         instructionTemplates
+	smsInstruction          instructionTemplates
+	contactPointInstruction *l10n.Template
+	whatsAppInstruction     instructionTemplates
 	uninformativeMessage    string
 
 	caaCodeEntryState         BrowserState
@@ -50,12 +57,16 @@ type browserPlatformProfile struct {
 func browserProfile(platform types.Platform) browserPlatformProfile {
 	profile := browserPlatformProfile{
 		serviceName:            "Facebook",
+		autofillDomain:         "facebook.com",
 		stepIDPrefix:           "fi.mau.meta.messengerlite",
 		initialState:           StateInitialMessenger,
-		credentialsInstruction: "Enter your Facebook credentials. The Messenger network will only work with Facebook accounts.",
-		loginRejected:          "Facebook rejected that login",
-		accountSelection:       "Choose the Facebook account to connect",
-		codeFieldName:          "One-time code sent to you",
+		credentialsInstruction: instructionTemplates{msgStepFBCredentialsInstructions, msgStepFBCredentialsErrorInstructions},
+		passwordInstruction:    instructionTemplates{msgStepFBPasswordInstructions, msgStepFBPasswordErrorInstructions},
+		loginRejected:          msgErrLoginRejected.Render(l10n.Params{"service": "Facebook"}),
+		accountSelection:       msgStepFBAccountSelectionInstructions,
+		captchaInstruction:     msgStepFBCaptchaInstructions,
+		dialogInstruction:      msgStepFBDialogInstructions,
+		codeFieldName:          msgFieldFBCodeName,
 		uninformativeMessage:   "Facebook rejected the login without providing a reason. It may help to try again, log in from the official app/website first, or change MFA settings for your Facebook account",
 		caaCodeEntryState:      StateCodeEntryPage,
 		authMethodState:        StateMFALandingPage,
@@ -77,16 +88,20 @@ func browserProfile(platform types.Platform) browserPlatformProfile {
 
 	profile.isInstagram = true
 	profile.serviceName = "Instagram"
+	profile.autofillDomain = "instagram.com"
 	profile.stepIDPrefix = "fi.mau.meta.instagram.caa"
 	profile.initialState = StateInitialInstagram
-	profile.credentialsInstruction = "Enter your Instagram email or username and password."
-	profile.loginRejected = "Instagram rejected that login"
-	profile.accountSelection = "Choose the Instagram account to connect"
-	profile.codeFieldName = "Instagram verification code"
-	profile.codeInstruction = "Enter the security code Instagram sent you"
-	profile.smsInstruction = "Enter the SMS code sent to your phone number"
-	profile.contactPointInstruction = "Choose where to receive an MFA code"
-	profile.whatsAppInstruction = "Enter the code sent to you on WhatsApp"
+	profile.credentialsInstruction = instructionTemplates{msgStepIGCredentialsInstructions, msgStepIGCredentialsErrorInstructions}
+	profile.passwordInstruction = instructionTemplates{msgStepIGPasswordInstructions, msgStepIGPasswordErrorInstructions}
+	profile.loginRejected = msgErrLoginRejected.Render(l10n.Params{"service": "Instagram"})
+	profile.accountSelection = msgStepIGAccountSelectionInstructions
+	profile.captchaInstruction = msgStepIGCaptchaInstructions
+	profile.dialogInstruction = msgStepIGDialogInstructions
+	profile.codeFieldName = msgFieldIGCodeName
+	profile.codeInstruction = instructionTemplates{msgStepIGCodeInstructions, msgStepIGCodeErrorInstructions}
+	profile.smsInstruction = instructionTemplates{msgStepIGSMSInstructions, msgStepIGSMSErrorInstructions}
+	profile.contactPointInstruction = msgStepIGContactPointInstructions
+	profile.whatsAppInstruction = instructionTemplates{msgStepIGWhatsAppInstructions, msgStepIGWhatsAppErrorInstructions}
 	profile.uninformativeMessage = "Instagram rejected the login without providing a reason. Try again later or complete the security check in the official app or website"
 	profile.caaCodeEntryState = StateAccountRecoveryPage
 	profile.authMethodState = StateChooseMFAPage
@@ -175,6 +190,9 @@ func (profile browserPlatformProfile) unhandledCredentialError(
 	if !profile.isInstagram {
 		return fmt.Errorf("tapping login button: %w", err)
 	}
+	if respErr, ok := errors.AsType[bridgev2.RespError](err); ok {
+		return respErr
+	}
 	if safeDetail != "" {
 		return fmt.Errorf("tapping instagram login button failed (%s %s)", errorKind, safeDetail)
 	}
@@ -203,7 +221,7 @@ func (profile browserPlatformProfile) prepareCodeSubmission(
 	if !profile.isInstagram {
 		return
 	}
-	browser.LastError = ""
+	browser.LastError = l10n.Message{}
 	resetPending := resetPendingCodeSubmissionFlags(button, browser.CurrentPage.Interpreter)
 	if resetPending > 0 {
 		log.Debug().Int("reset_count", resetPending).Msg("Reset stale " + description + " pending flags")
@@ -304,4 +322,47 @@ func instagramCodeInstructions(page *BloksBundle) string {
 		}
 	}
 	return strings.Join(instructions, "\n\n")
+}
+
+func (profile browserPlatformProfile) retryStalledCodeSubmission(
+	ctx context.Context,
+	browser *Browser,
+	input, button *BloksTreeComponent,
+	code string,
+	expectedState BrowserState,
+	actionRPCCountBefore uint64,
+	log *zerolog.Logger,
+) error {
+	if !profile.isInstagram || browser.State != expectedState || browser.ActionRPCCount != actionRPCCountBefore ||
+		browser.CurrentPage == nil || browser.CurrentPage.Interpreter == nil {
+		return nil
+	}
+	interp := browser.CurrentPage.Interpreter
+	inventory := buttonScriptInventory(button, interp)
+
+	localBackup, globalBackup := copyVariables(interp.LocalVars), copyVariables(interp.GlobalVars)
+	for pass := 0; pass < 2; pass++ {
+		names := inventory.variables
+		if pass == 1 {
+			names = nil
+		}
+		cleared := clearTrueFlags(interp, names)
+		if cleared == 0 {
+			continue
+		}
+		log.Debug().Int("pass", pass).Int("cleared_count", cleared).Msg("Retrying code submission with guard flags cleared")
+		if err := input.FillInput(ctx, interp, code); err != nil {
+			return fmt.Errorf("filling otp code input: %w", err)
+		}
+		if err := button.TapButton(ctx, interp); err != nil {
+			return err
+		}
+		if browser.ActionRPCCount != actionRPCCountBefore || browser.State != expectedState || browser.CurrentPage.Interpreter != interp {
+			return nil
+		}
+	}
+	interp.LocalVars = localBackup
+	clear(interp.GlobalVars)
+	maps.Copy(interp.GlobalVars, globalBackup)
+	return nil
 }

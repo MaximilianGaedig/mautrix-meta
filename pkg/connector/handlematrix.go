@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +14,7 @@ import (
 	"go.mau.fi/util/variationselector"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
+	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -28,6 +29,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
+	"go.mau.fi/mautrix-meta/pkg/msgconv/mediadl"
 )
 
 var (
@@ -49,12 +51,26 @@ func (m *MetaConnector) GenerateTransactionID(userID id.UserID, roomID id.RoomID
 	return networkid.RawTransactionID(strconv.FormatInt(methods.GenerateEpochID(), 10))
 }
 
-var (
-	ErrServerRejectedMessage = bridgev2.WrapErrorInStatus(errors.New("server rejected message")).WithErrorAsMessage().WithSendNotice(true)
-	ErrNotConnected          = bridgev2.WrapErrorInStatus(errors.New("not connected")).WithErrorAsMessage().WithSendNotice(true)
-)
+var ErrServerRejectedMessage = bridgev2.WrapErrorInStatus(errors.New("server rejected message")).
+	WithMessage("rejected by Facebook, if this keeps happening, check the Facebook website or app for a notice on your account").
+	WithStatus(event.MessageStatusFail).
+	WithErrorReason(event.MessageStatusNetworkError).
+	WithIsCertain(true).
+	WithSendNotice(true)
+
+var ErrMessageNotConfirmed = bridgev2.WrapErrorInStatus(errors.New("server didn't confirm message")).
+	WithMessage("Facebook didn't confirm that the message was sent").
+	WithSendNotice(true)
+
+var ErrNotConnected = bridgev2.WrapErrorInStatus(errors.New("not connected")).WithErrorAsMessage().WithSendNotice(true)
 
 const ConnectWaitTimeout = 1 * time.Minute
+
+const webStanzaIDPlatformBits = 0x1f << 17
+
+func makeWAMessageID(otid int64) waTypes.MessageID {
+	return strconv.FormatInt(otid&^webStanzaIDPlatformBits, 10)
+}
 
 func getOTID(inputTxnID networkid.RawTransactionID) int64 {
 	if inputTxnID != "" {
@@ -64,6 +80,31 @@ func getOTID(inputTxnID networkid.RawTransactionID) int64 {
 		}
 	}
 	return methods.GenerateEpochID()
+}
+
+// Relayed stickers and stickers from packs outside this account's tray are sent as images.
+func (m *MetaClient) getTrayStickerID(ctx context.Context, msg *bridgev2.MatrixMessage) int64 {
+	info := msg.Content.Info
+	if msg.Event.Type != event.EventSticker || msg.OrigSender != nil || !m.LoginMeta.Platform.IsMessenger() ||
+		info == nil || info.BridgedSticker == nil || info.BridgedSticker.Network != "facebook" {
+		return 0
+	}
+	packID, ok := strings.CutPrefix(info.BridgedSticker.PackURL, stickerPackURLPrefix)
+	stickerID, err := strconv.ParseInt(info.BridgedSticker.ID, 10, 64)
+	if !ok || packID == "" || err != nil || stickerID <= 0 {
+		return 0
+	}
+	packs, err := m.getStickerPacks(ctx)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to check sticker tray, sending sticker as image")
+		return 0
+	}
+	for _, pack := range packs {
+		if pack.ID == packID {
+			return stickerID
+		}
+	}
+	return 0
 }
 
 func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
@@ -85,18 +126,24 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		if err != nil {
 			return nil, wrapConversionError(fmt.Errorf("failed to convert message: %w", err))
 		}
-		messageID := strconv.FormatInt(otid, 10)
+		messageID := makeWAMessageID(otid)
 		chatJID := portalMeta.JID(msg.Portal.ID)
 		senderJID := m.WADevice.ID
+		if waMeta == nil {
+			waMeta = &waMsgApplication.MessageApplication_Metadata{}
+		}
 		resp, err := m.E2EEClient.SendFBMessage(ctx, chatJID, waMsg, waMeta, whatsmeow.SendRequestExtra{
 			ID: messageID,
 		})
 		if err != nil {
 			return nil, wrapMetaError(err)
 		}
+		m.uploadSentMessageToHistory(ctx, chatJID, messageID, "", waMsg, waMeta)
+		dbMessageID := metaid.MakeWAMessageID(chatJID, senderJID.ToNonAD(), messageID)
+		m.Main.AddMediaEditCache(msg.Portal, dbMessageID, &bridgev2.ConvertedMessagePart{Type: msg.Event.Type, Content: msg.Content})
 		return &bridgev2.MatrixMessageResponse{
 			DB: &database.Message{
-				ID:        metaid.MakeWAMessageID(chatJID, senderJID.ToNonAD(), messageID),
+				ID:        dbMessageID,
 				SenderID:  networkid.UserID(m.UserLogin.ID),
 				Timestamp: resp.Timestamp,
 			},
@@ -108,14 +155,18 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 			return nil, ErrNotConnected
 		}
 
+		stickerID := m.getTrayStickerID(ctx, msg)
 		tasks, err := m.Main.MsgConv.ToMeta(
-			ctx, m.Client, msg.Event, msg.Content, msg.ReplyTo, msg.ThreadRoot, otid, msg.OrigSender != nil, msg.Portal,
+			ctx, m.Client, msg.Event, msg.Content, msg.ReplyTo, msg.ThreadRoot, otid, msg.OrigSender != nil, msg.Portal, stickerID,
 		)
 		if errors.Is(err, types.ErrPleaseReloadPage) && m.canReconnect() {
 			log.Debug().Err(err).Msg("Doing full reconnect and retrying upload")
 			m.FullReconnect()
+			if !m.connectWaiter.WaitTimeout(ConnectWaitTimeout) {
+				return nil, ErrNotConnected
+			}
 			tasks, err = m.Main.MsgConv.ToMeta(
-				ctx, m.Client, msg.Event, msg.Content, msg.ReplyTo, msg.ThreadRoot, otid, msg.OrigSender != nil, msg.Portal,
+				ctx, m.Client, msg.Event, msg.Content, msg.ReplyTo, msg.ThreadRoot, otid, msg.OrigSender != nil, msg.Portal, stickerID,
 			)
 		}
 		if errors.Is(err, httpclient.ErrTokenInvalidated) {
@@ -124,11 +175,13 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 			}
 			return nil, wrapMetaError(err)
 		} else if errors.Is(err, httpclient.ErrConsentRequired) {
-			m.UserLogin.BridgeState.Send(status.BridgeState{
+			m.permanentErrored.Store(true)
+			m.metaState = status.BridgeState{
 				StateEvent: status.StateBadCredentials,
 				Error:      FBConsentRequired,
 				UserAction: status.UserActionRestart,
-			})
+			}
+			m.sendBridgeState(m.metaState)
 			return nil, wrapMetaError(err)
 		} else if err != nil {
 			return nil, wrapConversionError(fmt.Errorf("failed to convert message: %w", err))
@@ -170,6 +223,7 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 		}
 
 		log.Trace().Any("response", resp).Msg("Meta send response")
+		log.Debug().Strs("response_table_fields", resp.NonNilFields()).Msg("Got Meta send response")
 		var msgID string
 		if resp != nil {
 			for _, replace := range resp.LSReplaceOptimsiticMessage {
@@ -185,16 +239,16 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 				}
 				for _, failed := range resp.LSHandleFailedTask {
 					log.Warn().Str("message", failed.Message).Msg("Sending message failed (task)")
-					return nil, fmt.Errorf("%w: %s", ErrServerRejectedMessage, failed.Message)
+					return nil, fmt.Errorf("%w: %s", ErrMessageNotConfirmed, failed.Message)
 				}
-				return nil, fmt.Errorf("%w: message send response didn't include message ID", ErrServerRejectedMessage)
+				return nil, fmt.Errorf("%w: message send response didn't include message ID", ErrMessageNotConfirmed)
 			}
 		}
 		var parsedTSTime time.Time
 		parsedTS, err := methods.ParseMessageID(msgID)
 		if err != nil {
 			log.Warn().Err(err).Str("message_id", msgID).Msg("Failed to parse message ID")
-			return nil, fmt.Errorf("%w: failed to parse message ID: %v", ErrServerRejectedMessage, err)
+			return nil, fmt.Errorf("%w: failed to parse message ID: %v", ErrMessageNotConfirmed, err)
 		} else {
 			parsedTSTime = time.UnixMilli(parsedTS)
 			if parsedTSTime.Before(time.Now().Add(-1 * time.Hour)) {
@@ -214,9 +268,11 @@ func (m *MetaClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.Matr
 			}
 		}
 
+		dbMessageID := metaid.MakeFBMessageID(msgID)
+		m.Main.AddMediaEditCache(msg.Portal, dbMessageID, &bridgev2.ConvertedMessagePart{Type: msg.Event.Type, Content: msg.Content})
 		return &bridgev2.MatrixMessageResponse{
 			DB: &database.Message{
-				ID:        metaid.MakeFBMessageID(msgID),
+				ID:        dbMessageID,
 				SenderID:  networkid.UserID(m.UserLogin.ID),
 				Timestamp: parsedTSTime,
 			},
@@ -311,7 +367,7 @@ func (m *MetaClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.Mat
 		})
 		portalJID := msg.Portal.Metadata.(*metaid.PortalMetadata).JID(msg.Portal.ID)
 		resp, err := m.E2EEClient.SendFBMessage(ctx, portalJID, consumerMsg, nil, whatsmeow.SendRequestExtra{
-			ID: waTypes.MessageID(msg.InputTransactionID),
+			ID: makeWAMessageID(getOTID(msg.InputTransactionID)),
 		})
 		zerolog.Ctx(ctx).Trace().Any("response", resp).Msg("WhatsApp reaction response")
 		return nil, wrapMetaError(err)
@@ -360,7 +416,7 @@ func (m *MetaClient) HandleMatrixReactionRemove(ctx context.Context, msg *bridge
 		})
 		portalJID := msg.Portal.Metadata.(*metaid.PortalMetadata).JID(msg.Portal.ID)
 		resp, err := m.E2EEClient.SendFBMessage(ctx, portalJID, consumerMsg, nil, whatsmeow.SendRequestExtra{
-			ID: waTypes.MessageID(msg.InputTransactionID),
+			ID: makeWAMessageID(getOTID(msg.InputTransactionID)),
 		})
 		zerolog.Ctx(ctx).Trace().Any("response", resp).Msg("WhatsApp reaction response")
 		return wrapMetaError(err)
@@ -370,6 +426,9 @@ func (m *MetaClient) HandleMatrixReactionRemove(ctx context.Context, msg *bridge
 }
 
 func (m *MetaClient) HandleMatrixEdit(ctx context.Context, edit *bridgev2.MatrixEdit) error {
+	if edit.EditTarget.Metadata.(*metaid.MessageMetadata).PollResponse {
+		return bridgev2.ErrEditsNotSupported
+	}
 	if m.LoginMeta.Cookies == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
@@ -381,7 +440,7 @@ func (m *MetaClient) HandleMatrixEdit(ctx context.Context, edit *bridgev2.Matrix
 			return ErrNotConnected
 		}
 		fakeSendTasks, err := m.Main.MsgConv.ToMeta(
-			ctx, m.Client, edit.Event, edit.Content, nil, nil, otid, false, edit.Portal,
+			ctx, m.Client, edit.Event, edit.Content, nil, nil, otid, false, edit.Portal, 0,
 		)
 		if err != nil {
 			return wrapConversionError(fmt.Errorf("failed to convert message: %w", err))
@@ -475,7 +534,7 @@ func (m *MetaClient) HandleMatrixEdit(ctx context.Context, edit *bridgev2.Matrix
 		edit.EditTarget.Metadata.(*metaid.MessageMetadata).EditTimestamp = edit.Event.Timestamp
 		portalJID := edit.Portal.Metadata.(*metaid.PortalMetadata).JID(edit.Portal.ID)
 		resp, err := m.E2EEClient.SendFBMessage(ctx, portalJID, consumerMsg, nil, whatsmeow.SendRequestExtra{
-			ID: strconv.FormatInt(otid, 10),
+			ID: makeWAMessageID(otid),
 		})
 		log.Trace().Any("response", resp).Msg("WhatsApp edit response")
 		return wrapMetaError(err)
@@ -485,6 +544,9 @@ func (m *MetaClient) HandleMatrixEdit(ctx context.Context, edit *bridgev2.Matrix
 }
 
 func (m *MetaClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {
+	if msg.TargetMessage.Metadata.(*metaid.MessageMetadata).PollResponse {
+		return bridgev2.ErrRedactionsNotSupported
+	}
 	if m.LoginMeta.Cookies == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
@@ -506,15 +568,18 @@ func (m *MetaClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev
 			Key: m.messageIDToWAKey(messageID),
 		})
 		portalJID := msg.Portal.Metadata.(*metaid.PortalMetadata).JID(msg.Portal.ID)
-		resp, err := m.E2EEClient.SendFBMessage(ctx, portalJID, consumerMsg, nil, whatsmeow.SendRequestExtra{
-			ID: waTypes.MessageID(msg.InputTransactionID),
+		revokeID := makeWAMessageID(getOTID(msg.InputTransactionID))
+		waMeta := &waMsgApplication.MessageApplication_Metadata{}
+		resp, err := m.E2EEClient.SendFBMessage(ctx, portalJID, consumerMsg, waMeta, whatsmeow.SendRequestExtra{
+			ID: revokeID,
 		})
 		log.Trace().Any("response", resp).Msg("WhatsApp delete response")
-		return wrapMetaError(err)
-	default:
-		if pollID, voterID, ok := parsePollVoteID(msg.TargetMessage.ID); ok {
-			return m.retractPollVote(ctx, msg, pollID, voterID)
+		if err != nil {
+			return wrapMetaError(err)
 		}
+		m.uploadSentMessageToHistory(ctx, portalJID, revokeID, messageID.ID, consumerMsg, waMeta)
+		return nil
+	default:
 		return fmt.Errorf("invalid message ID")
 	}
 }
@@ -523,9 +588,10 @@ func (m *MetaClient) HandleMatrixReadReceipt(ctx context.Context, receipt *bridg
 	if m.LoginMeta.Cookies == nil {
 		return bridgev2.ErrNotLoggedIn
 	}
-	if !receipt.ReadUpTo.After(receipt.LastRead) {
+	if receipt.Receipt.IsThread() || !receipt.ReadUpTo.After(receipt.LastRead) {
 		return nil
 	}
+	go m.syncStaleCommunityPortal(m.Main.Bridge.BackgroundCtx, receipt.Portal)
 	if receipt.LastRead.IsZero() {
 		receipt.LastRead = receipt.ReadUpTo.Add(-5 * time.Second)
 	}
@@ -541,6 +607,10 @@ func (m *MetaClient) HandleMatrixReadReceipt(ctx context.Context, receipt *bridg
 		Time("read_up_to", receipt.ReadUpTo).
 		Int("message_count", len(messages)).
 		Msg("Handling read receipt")
+	portalMeta := receipt.Portal.Metadata.(*metaid.PortalMetadata)
+	if portalMeta.FBThreadKey == 0 && portalMeta.ThreadType == table.ENCRYPTED_OVER_WA_ONE_TO_ONE && !receipt.Implicit && !receipt.Portal.MessageRequest {
+		m.fetchHybridThreadKey(ctx, receipt.Portal, receipt.ReadUpTo)
+	}
 	waMessagesToRead := make(map[waTypes.JID][]string)
 	fbMessagesToRead := make(map[int64]time.Time)
 	for _, msg := range messages {
@@ -551,6 +621,13 @@ func (m *MetaClient) HandleMatrixReadReceipt(ctx context.Context, receipt *bridg
 				fbMessagesToRead[threadKey] = msg.Timestamp
 			}
 		case metaid.ParsedWAMessageID:
+			readTS := msg.Timestamp
+			if readTS.Nanosecond() == 0 {
+				readTS = readTS.Add(999 * time.Millisecond)
+			}
+			if portalMeta.FBThreadKey != 0 && fbMessagesToRead[portalMeta.FBThreadKey].Before(readTS) {
+				fbMessagesToRead[portalMeta.FBThreadKey] = readTS
+			}
 			if msg.SenderID == networkid.UserID(m.UserLogin.ID) {
 				continue
 			}
@@ -567,6 +644,9 @@ func (m *MetaClient) HandleMatrixReadReceipt(ctx context.Context, receipt *bridg
 			continue
 		}
 		var syncGroup int64 = 1
+		if threadID == portalMeta.FBThreadKey {
+			syncGroup = 95
+		}
 		// TODO set sync group to 104 for community groups?
 		resp, err := m.Client.ExecuteTasks(ctx, &socket.ThreadMarkReadTask{
 			ThreadId:            threadID,
@@ -580,7 +660,7 @@ func (m *MetaClient) HandleMatrixReadReceipt(ctx context.Context, receipt *bridg
 			log.Debug().Time("read_watermark", fbMessageToReadTS).Msg("Read receipt sent")
 		}
 	}
-	portalJID := receipt.Portal.Metadata.(*metaid.PortalMetadata).JID(receipt.Portal.ID)
+	portalJID := portalMeta.JID(receipt.Portal.ID)
 	if len(waMessagesToRead) > 0 && !portalJID.IsEmpty() {
 		for messageSender, ids := range waMessagesToRead {
 			err = m.E2EEClient.MarkRead(ctx, ids, receipt.Receipt.Timestamp, portalJID, messageSender)
@@ -592,11 +672,44 @@ func (m *MetaClient) HandleMatrixReadReceipt(ctx context.Context, receipt *bridg
 	return nil
 }
 
+func (m *MetaClient) fetchHybridThreadKey(ctx context.Context, portal *bridgev2.Portal, bumpTS time.Time) {
+	log := zerolog.Ctx(ctx)
+	threadJID := metaid.ParseFBPortalID(portal.ID)
+	if networkid.UserLoginID(portal.ID) == m.UserLogin.ID {
+		return
+	}
+	fbThreadKey, _, err := m.Main.DB.GetHybridThreadInfoByJID(ctx, m.UserLogin.ID, threadJID)
+	if err != nil {
+		log.Warn().Err(err).Msg("Failed to get persisted hybrid thread key")
+	}
+	if fbThreadKey == 0 {
+		if !m.requestedHybridKeys.Add(threadJID) {
+			return
+		}
+		fbThreadKey, err = m.CreateWhatsAppDM(ctx, threadJID, bumpTS)
+		if err != nil {
+			log.Warn().Err(err).Msg("Failed to fetch hybrid thread key")
+			m.requestedHybridKeys.Remove(threadJID)
+			return
+		} else if fbThreadKey == 0 {
+			log.Warn().Msg("Didn't get a hybrid thread key")
+			return
+		}
+		log.Debug().Int64("fb_thread_key", fbThreadKey).Msg("Fetched hybrid thread key")
+	}
+	portal.Metadata.(*metaid.PortalMetadata).FBThreadKey = fbThreadKey
+	err = portal.Save(ctx)
+	if err != nil {
+		log.Err(err).Msg("Failed to save portal after fetching hybrid thread key")
+	}
+}
+
 // Note: the handling of typing notifications for facebook E2EE is
 // very similar to the handling of typing notifications in the
 // whatsapp bridge, because they both use the same API.
 
 func (m *MetaClient) HandleMatrixViewingChat(ctx context.Context, msg *bridgev2.MatrixViewingChat) error {
+	go m.syncStaleCommunityPortal(m.Main.Bridge.BackgroundCtx, msg.Portal)
 	if m.E2EEClient == nil {
 		return nil
 	}
@@ -693,6 +806,7 @@ func (t *MetaClient) HandleMatrixDeleteChat(ctx context.Context, chat *bridgev2.
 				_, err = t.Client.ExecuteTasks(ctx, &socket.RemoveParticipantTask{
 					ThreadID:  threadID,
 					ContactID: metaid.ParseUserLoginID(t.UserLogin.ID),
+					SyncGroup: 1,
 				})
 			}
 			if err != nil {
@@ -709,23 +823,62 @@ func (m *MetaClient) HandleMatrixAcceptMessageRequest(ctx context.Context, msg *
 	threadID := metaid.ParseFBPortalID(msg.Portal.ID)
 	platform := m.LoginMeta.Platform
 
+	// Hybrid (E2EE) threads must be accepted in sync group 95 using their original Facebook thread
+	// key rather than the WhatsApp thread JID the portal is keyed by.
+	portalMeta := msg.Portal.Metadata.(*metaid.PortalMetadata)
+	threadKey := threadID
+	syncGroup := int64(1)
+	if portalMeta.ThreadType.IsWhatsApp() && portalMeta.FBThreadKey != 0 {
+		threadKey = portalMeta.FBThreadKey
+		syncGroup = 95
+	}
+
 	zerolog.Ctx(ctx).Info().
 		Int64("thread_id", threadID).
+		Int64("thread_key", threadKey).
+		Int64("sync_group", syncGroup).
 		Any("platform", platform).
 		Bool("implicit", msg.Content != nil && msg.Content.IsImplicit).
 		Msg("Accepting message request")
-
-	// Message-request threads live in sync group 95, and hybrid (E2EE) threads must be accepted
-	// using their original Facebook thread key rather than the WhatsApp thread JID the portal is
-	// keyed by.
-	threadKey := threadID
-	if fbKey := msg.Portal.Metadata.(*metaid.PortalMetadata).FBThreadKey; fbKey != 0 {
-		threadKey = fbKey
-	}
 	_, err := m.Client.ExecuteTasks(ctx, &socket.AcceptMessageRequestTask{
 		ThreadKey: threadKey,
-		SyncGroup: 95,
+		SyncGroup: syncGroup,
 	})
+	return wrapMetaError(err)
+}
+
+var _ bridgev2.MuteHandlingNetworkAPI = (*MetaClient)(nil)
+
+func (m *MetaClient) HandleMute(ctx context.Context, msg *bridgev2.MatrixMute) error {
+	portalMeta := msg.Portal.Metadata.(*metaid.PortalMetadata)
+	threadKey := metaid.ParseFBPortalID(msg.Portal.ID)
+	syncGroup := int64(1)
+	if portalMeta.ThreadType.IsWhatsApp() {
+		if portalMeta.FBThreadKey == 0 {
+			return fmt.Errorf("encrypted chat has no Messenger thread key")
+		}
+		threadKey = portalMeta.FBThreadKey
+		syncGroup = 95
+	}
+	var muteExpireTimeMS int64
+	if mutedUntil := msg.Content.GetMutedUntilTime(); mutedUntil == event.MutedForever {
+		muteExpireTimeMS = -1
+	} else if mutedUntil.After(time.Now()) {
+		muteExpireTimeMS = mutedUntil.UnixMilli()
+	}
+	resp, err := m.Client.ExecuteTasks(ctx, &socket.MuteThreadTask{
+		ThreadKey:        threadKey,
+		MuteExpireTimeMS: muteExpireTimeMS,
+		SyncGroup:        syncGroup,
+	}, &socket.MuteCallsFromThreadTask{
+		ThreadKey:             threadKey,
+		MuteCallsExpireTimeMS: muteExpireTimeMS,
+		RequestID:             uuid.NewString(),
+		SyncGroup:             syncGroup,
+	})
+	if err == nil && len(resp.LSIssueNewError) > 0 {
+		err = fmt.Errorf("%w: %s", ErrServerRejectedMessage, resp.LSIssueNewError[0].ErrorMessage)
+	}
 	return wrapMetaError(err)
 }
 
@@ -747,48 +900,54 @@ func (m *MetaClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.Mat
 func (m *MetaClient) HandleMatrixRoomAvatar(ctx context.Context, msg *bridgev2.MatrixRoomAvatar) (bool, error) {
 	if msg.Portal.RoomType == database.RoomTypeDM {
 		return false, fmt.Errorf("changing avatar not supported in DMs")
+	} else if m.Client == nil {
+		return false, bridgev2.ErrNotLoggedIn
 	}
-	if msg.Content.URL == "" {
-		// TODO: handle removing avatar. Messenger web doesn't have a remove option?
-		return false, fmt.Errorf("removing avatar not implemented")
+	var url id.ContentURIString
+	if msg.Content != nil {
+		url = msg.Content.URL
 	}
-	if err := m.setThreadAvatar(ctx, metaid.ParseFBPortalID(msg.Portal.ID), msg.Content.URL); err != nil {
+	if err := m.setThreadAvatar(ctx, msg.Portal, url); err != nil {
 		return false, wrapMetaError(err)
 	}
 	// TODO update portal metadata
 	return true, nil
 }
 
-// setThreadAvatar uploads a Matrix image and makes it a Messenger group's picture.
-func (m *MetaClient) setThreadAvatar(ctx context.Context, threadID int64, url id.ContentURIString) error {
-	data, err := m.Main.Bridge.Bot.DownloadMedia(ctx, url, nil)
-	if err != nil {
-		return fmt.Errorf("failed to download avatar: %w", err)
+// setThreadAvatar uploads a Matrix image and makes it a Messenger group's picture, or removes the
+// picture if there is no image.
+func (m *MetaClient) setThreadAvatar(ctx context.Context, portal *bridgev2.Portal, url id.ContentURIString) error {
+	threadID := metaid.ParseFBPortalID(portal.ID)
+	var imageID int64
+	if url != "" {
+		var err error
+		imageID, err = mediadl.ReuploadFileToMeta(ctx, m.Client.GetHTTP(), m.Client.MessengerLite.GetNativeSession(), portal, &event.MessageEventContent{
+			MsgType:  event.MsgImage,
+			URL:      url,
+			FileName: "avatar.jpg",
+			Info:     &event.FileInfo{},
+		})
+		if err != nil {
+			return fmt.Errorf("failed to upload avatar: %w", err)
+		}
+		if imageID == 0 {
+			return fmt.Errorf("no image ID received from upload")
+		}
 	}
-	mimeType := http.DetectContentType(data)
-	resp, err := m.Client.GetHTTP().SendMercuryUploadRequest(ctx, threadID, &httpclient.MercuryUploadMedia{
-		Filename:  "avatar.jpg",
-		MimeType:  mimeType,
-		MediaData: data,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to upload avatar: %w", err)
-	}
-	imageID := resp.Payload.RealMetadata.GetFbId()
-	if imageID == 0 {
-		return fmt.Errorf("no image ID received from upload")
-	}
-	_, err = m.Client.ExecuteTasks(ctx, &socket.SetThreadImageTask{
+	resp, err := m.Client.ExecuteTasks(ctx, &socket.SetThreadImageTask{
 		ThreadKey: threadID,
 		ImageID:   imageID,
 		SyncGroup: 1,
 	})
+	if err == nil && len(resp.LSIssueNewError) > 0 {
+		err = fmt.Errorf("%w: %s", ErrServerRejectedMessage, resp.LSIssueNewError[0].ErrorMessage)
+	}
 	return err
 }
 
 func (m *MetaClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.MatrixMembershipChange) (*bridgev2.MatrixMembershipResult, error) {
-	if msg.Portal.RoomType == database.RoomTypeDM {
-		return nil, errors.New("cannot change members for DM")
+	if (msg.Type.IsSelf && msg.OrigSender != nil) || msg.Portal.RoomType == database.RoomTypeDM {
+		return nil, nil
 	}
 
 	var targetID int64
@@ -843,6 +1002,7 @@ func (m *MetaClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.M
 		task = &socket.RemoveParticipantTask{
 			ThreadID:  threadID,
 			ContactID: targetID,
+			SyncGroup: 1,
 		}
 	default:
 		return nil, nil
@@ -852,6 +1012,57 @@ func (m *MetaClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.M
 		return nil, wrapMetaError(err)
 	}
 	return &bridgev2.MatrixMembershipResult{}, nil
+}
+
+var _ bridgev2.PowerLevelHandlingNetworkAPI = (*MetaClient)(nil)
+
+var ErrUnsupportedPowerLevelChange = bridgev2.WrapErrorInStatus(errors.New("only admin and regular member levels are supported in Messenger groups")).
+	WithIsCertain(true).
+	WithErrorAsMessage().
+	WithStatus(event.MessageStatusFail).
+	WithErrorReason(event.MessageStatusUnsupported)
+
+func (m *MetaClient) HandleMatrixPowerLevels(ctx context.Context, msg *bridgev2.MatrixPowerLevelChange) (bool, error) {
+	if !m.LoginMeta.Platform.IsMessenger() || msg.Portal.Metadata.(*metaid.PortalMetadata).ThreadType != table.GROUP_THREAD {
+		return false, bridgev2.ErrPowerLevelsNotSupported
+	}
+	threadID := metaid.ParseFBPortalID(msg.Portal.ID)
+	tasks := make([]socket.Task, 0, len(msg.Users))
+	for _, change := range msg.Users {
+		wasAdmin := change.OrigLevel >= powerGroupAdmin
+		isAdmin := change.NewIsSet && change.NewLevel >= powerGroupModerator
+		if wasAdmin == isAdmin {
+			return false, ErrUnsupportedPowerLevelChange
+		}
+		var contactID int64
+		switch target := change.Target.(type) {
+		case *bridgev2.Ghost:
+			contactID = metaid.ParseUserID(target.ID)
+		case *bridgev2.UserLogin:
+			contactID = metaid.ParseUserLoginID(target.ID)
+		}
+		if contactID == 0 {
+			return false, ErrUnsupportedPowerLevelChange
+		}
+		task := &socket.UpdateAdminTask{
+			ThreadKey: threadID,
+			ContactID: contactID,
+		}
+		if isAdmin {
+			task.IsAdmin = 1
+		}
+		tasks = append(tasks, task)
+	}
+	if len(tasks) == 0 {
+		return false, nil
+	}
+	resp, err := m.Client.ExecuteTasks(ctx, tasks...)
+	if err != nil {
+		return false, wrapMetaError(err)
+	} else if len(resp.LSIssueNewError) > 0 {
+		return false, fmt.Errorf("%w: %s", ErrServerRejectedMessage, resp.LSIssueNewError[0].ErrorMessage)
+	}
+	return true, nil
 }
 
 var _ bridgev2.UserBlockingNetworkAPI = (*MetaClient)(nil)

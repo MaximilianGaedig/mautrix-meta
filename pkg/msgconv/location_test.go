@@ -25,7 +25,7 @@ func TestMatrixLocationIsSentAsTextWithMapLink(t *testing.T) {
 		Body:    "Cafe Example",
 		GeoURI:  "geo:52.500000,13.400000",
 	}
-	tasks, err := mc.ToMeta(context.Background(), &messagix.Client{}, &event.Event{Type: event.EventMessage}, content, nil, nil, 77, false, portal)
+	tasks, err := mc.ToMeta(context.Background(), &messagix.Client{}, &event.Event{Type: event.EventMessage}, content, nil, nil, 77, false, portal, 0)
 	if err != nil {
 		t.Fatalf("a location must be sent: %v", err)
 	}
@@ -42,7 +42,7 @@ func TestMatrixLocationWithoutCoordinatesIsRejected(t *testing.T) {
 	mc := &MessageConverter{HTMLParser: textfmt.NewMatrixParser(nil)}
 	portal := &bridgev2.Portal{Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: metaid.MakeFBPortalID(4242)}, Metadata: &metaid.PortalMetadata{}}}
 	_, err := mc.ToMeta(context.Background(), &messagix.Client{}, &event.Event{Type: event.EventMessage},
-		&event.MessageEventContent{MsgType: event.MsgLocation, Body: "nowhere"}, nil, nil, 77, false, portal)
+		&event.MessageEventContent{MsgType: event.MsgLocation, Body: "nowhere"}, nil, nil, 77, false, portal, 0)
 	if err == nil {
 		t.Error("a location message without a geo URI cannot be sent")
 	}

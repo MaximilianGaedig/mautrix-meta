@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,7 +25,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 )
 
-const instagramCAAWebLoginDocID = "27972648395719857"
+const instagramCAAWebLoginDocID = "28077768681846394"
 const instagramCAAWebLoginOperation = "useCDSWebLoginMutation"
 const instagramCAAWebLoginRoute = "comet.igweb.PolarisCAAIGLoginHomepageRoute"
 
@@ -100,7 +101,7 @@ func parseInstagramCAALoginPage(body []byte) (*instagramCAALoginPage, error) {
 		}
 	}
 	err := visitInstagramJSONScripts(body, func(data []byte) error {
-		if !gjson.ValidBytes(data) {
+		if !json.Valid(data) {
 			return ErrInstagramWebCheckpointUnsupported
 		}
 		visit(gjson.ParseBytes(data), 0)
@@ -128,12 +129,12 @@ func (c *Client) instagramCAAWebLoginVariables(page *instagramCAALoginPage, iden
 	}
 	keyID := page.encryption.Get("key_id")
 	publicKey := page.encryption.Get("public_key").String()
-	if keyID.Type != gjson.Number || keyID.Int() < 1 || keyID.Int() > 255 || keyID.Float() != float64(keyID.Int()) || len(publicKey) != 64 {
+	if keyID.Type != gjson.Number || keyID.Int() < 0 || keyID.Int() > 255 || keyID.Float() != float64(keyID.Int()) || len(publicKey) != 64 {
 		return nil, ErrInstagramWebCheckpointUnsupported
 	}
 	encrypted, err := crypto.EncryptInstagramWebPassword(int(keyID.Int()), publicKey, password)
 	if err != nil {
-		return nil, ErrInstagramWebCheckpointRequestFailed
+		return nil, fmt.Errorf("%w: %v", ErrInstagramWebCheckpointRequestFailed, err)
 	}
 	extra := map[string]string{
 		"ab_test_data": "", "shared_prefs_data": "", "cuid": form.Get("idd_user_crypted_uid").String(),
@@ -188,27 +189,32 @@ func (c *Client) instagramCAAWebMutation(ctx context.Context, operation, docID s
 	}
 	// A rejected or lost response is terminal for this submission, never a reason
 	// to try AJAX or the mobile password endpoint with the same credentials.
-	return c.instagramWebGraphQLRequest(ctx, rq, c.GetEndpoint("login"), csrf)
+	return c.instagramWebGraphQLRequest(ctx, rq, c.GetEndpoint("login"), csrf, nil)
 }
 
 // instagramWebChallengeFromRedirect returns a webview challenge for a CAA login
 // response whose redirect_uri points at a verification the bridge cannot complete
 // itself, or nil if there is no trusted instagram.com URL to hand off.
 func instagramWebChallengeFromRedirect(data gjson.Result) *InstagramWebTwoFactorChallenge {
-	redirect := strings.TrimSpace(data.Get("redirect_uri").String())
+	field := data.Get("redirect_uri")
+	if field.Type != gjson.String {
+		return nil
+	}
+	redirect := strings.TrimSpace(field.String())
 	if redirect == "" {
 		return nil
 	}
-	target, valid := resolveInstagramAuthPlatformURL("https://www.instagram.com/", redirect)
-	if !valid {
-		return nil
+	if target, valid := resolveInstagramAuthPlatformURL("https://www.instagram.com/", redirect); valid {
+		return &InstagramWebTwoFactorChallenge{ChallengeURL: target.String()}
+	} else if target, valid := resolveInstagramAuthPlatformWebviewURL("https://www.instagram.com/", redirect); valid {
+		return &InstagramWebTwoFactorChallenge{ChallengeURL: target.String()}
 	}
-	return &InstagramWebTwoFactorChallenge{ChallengeURL: target.String()}
+	return nil
 }
 
 func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []byte, identifier, csrf string) (*InstagramWebTwoFactorChallenge, error) {
 	body = bytes.TrimPrefix(bytes.TrimSpace(body), httpclient.AntiJSPrefix)
-	if !gjson.ValidBytes(body) {
+	if !json.Valid(body) {
 		return nil, ErrInstagramWebCheckpointRequestFailed
 	}
 	root := gjson.ParseBytes(body)
@@ -219,7 +225,7 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 	}
 	errorStyle := data.Get("error_style").String()
 	switch errorStyle {
-	case "INLINE", "GENERIC_BANNER", "RATE_LIMIT_BANNER":
+	case "INLINE", "INLINE_PASSWORD", "GENERIC_BANNER", "RATE_LIMIT_BANNER":
 	default:
 		errorStyle = "other"
 	}
@@ -265,7 +271,8 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 		}
 		return nil, ErrInstagramWebCheckpointCAPTCHA
 	}
-	if redirect := data.Get("redirect_uri").String(); redirect != "" {
+	if field := data.Get("redirect_uri"); field.Type == gjson.String && strings.TrimSpace(field.String()) != "" {
+		redirect := field.String()
 		if target, valid := resolveInstagramAuthPlatformURL("https://www.instagram.com/", redirect); valid {
 			if strings.HasPrefix(target.Path, "/auth_platform/") {
 				challenge, err := c.startInstagramAuthPlatform(ctx, redirect, "")
@@ -287,6 +294,9 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 				c.webAuthPlatform = &instagramAuthPlatformState{url: mustParseURL(c.GetEndpoint("login"))}
 				if err := c.advanceInstagramAuthPlatform(ctx, target.String()); err != nil {
 					c.webAuthPlatform = nil
+					if challengeURL, ok := InstagramWebChallengeURL(err); ok {
+						return &InstagramWebTwoFactorChallenge{ChallengeURL: challengeURL}, nil
+					}
 					// An interactive verification the bridge cannot drive itself is handed
 					// to a client webview via the trusted instagram.com URL. Every other
 					// error (credential rejection, rate limits, cancellation) is preserved.
@@ -300,6 +310,8 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 				}
 				return nil, nil
 			}
+		} else if challenge := instagramWebChallengeFromRedirect(data); challenge != nil {
+			return challenge, nil
 		} else {
 			return nil, ErrInstagramWebCheckpointUnsupported
 		}
@@ -308,7 +320,7 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 	// dispatch. recaptcha_needed can accompany an ordinary AuthPlatform redirect;
 	// only is_ig_login_recaptcha selects its interactive CAPTCHA dialog.
 	if data.Get("reg_nta_context").Type != gjson.Null {
-		return nil, ErrInstagramWebCheckpointUnsupported
+		return nil, ErrInstagramWebRegistrationOffered
 	} else if data.Get("recaptcha_needed").Bool() {
 		if challenge := instagramWebChallengeFromRedirect(data); challenge != nil {
 			return challenge, nil
@@ -327,7 +339,7 @@ func (c *Client) handleInstagramCAAWebLoginResponse(ctx context.Context, body []
 		return nil, ErrInstagramWebCheckpointUnsupported
 	}
 	// INLINE is the frontend's recoverable input-error style, not a server failure.
-	if data.Get("error_style").String() == "INLINE" && data.Get("error_message.text").String() != "" {
+	if (errorStyle == "INLINE" || errorStyle == "INLINE_PASSWORD") && data.Get("error_message.text").String() != "" {
 		return nil, ErrInstagramWebCredentialsRejected
 	}
 	style, message, code := data.Get("error_style"), data.Get("error_message"), data.Get("error_code")

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/exmime"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/instamadilloAddMessage"
 	"go.mau.fi/whatsmeow/proto/instamadilloCoreTypeAdminMessage"
@@ -86,9 +85,7 @@ func (mc *MessageConverter) igReupload(
 	if transport.Ancillary.GetMimetype() == "" {
 		transport.Ancillary.Mimetype = &defaultMime
 	}
-	return mc.reuploadWhatsAppAttachment(ctx, transport, mediaType, func(ctx context.Context, data []byte, mimeType string) ([]byte, string, string, error) {
-		return data, mimeType, baseName + exmime.ExtensionFromMimetype(mimeType), nil
-	})
+	return mc.reuploadWhatsAppAttachment(ctx, transport, mediaType, baseName, baseName, nil)
 }
 
 func (mc *MessageConverter) igPhoto(ctx context.Context, photo *instamadilloCoreTypeMedia.StaticPhoto) (*bridgev2.ConvertedMessagePart, error) {

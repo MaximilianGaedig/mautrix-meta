@@ -9,6 +9,7 @@ import (
 	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,13 @@ import (
 )
 
 type CheckpointError struct {
+	error
+	URL                         string
+	UID                         int64
+	StartInternalWebviewFromURL bool
+}
+
+type ToastError struct {
 	error
 }
 
@@ -37,16 +45,21 @@ type InterpBridge struct {
 	HasAppPermissions      func(permissions ...string) bool
 	GetSecureNonces        func() []string
 	GetSecureNoncesForUser func(userKey string) any
+	WriteSecureNonce       func(ctx context.Context, nonceType, userID, nonce string)
+	DeleteSecureNonce      func(ctx context.Context, nonceType, userID string)
 	DoPageRPC              func(ctx context.Context, name string, params map[string]string) (*BloksBundle, error)
 	DoActionRPC            func(ctx context.Context, name string, params map[string]string) (*BloksScriptNode, error)
-	DisplayNewScreen       func(context.Context, string, *BloksBundle) error
+	DisplayNewScreen       func(ctx context.Context, name, tag string, page *BloksBundle) error
 	HandleLoginResponse    func(ctx context.Context, data string) error
-	StartTimer             func(name string, interval time.Duration, callback func() error) error
+	StartTimer             func(name string, interval time.Duration, callback func(context.Context) error) error
 	CancelTimer            func(name string) error
 	OpenURL                func(url string) error
 	OpenDialog             func(context.Context, *BloksDialog) error
 	PopScreen              func(context.Context, string) error
+	UnwindToScreen         func(ctx context.Context, tag string) error
 	HandleVariableChange   func(ctx context.Context, name string, value *BloksScriptLiteral) error
+
+	ShowLoggedInResetPassword func(ctx context.Context) error
 }
 
 type BloksDialogButton struct {
@@ -66,24 +79,46 @@ type Interpreter struct {
 
 	Scripts      map[BloksScriptID]*BloksLambda
 	Payloads     map[BloksPayloadID]*BloksBundleRef
+	Values       map[BloksValueID]*BloksScriptNode
 	LocalVars    map[BloksVariableID]*BloksScriptLiteral
 	GlobalVars   map[BloksVariableID]*BloksScriptLiteral
 	SessionStore map[string]*BloksScriptLiteral
 }
 
-func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *Interpreter, clearLocals bool) (*Interpreter, error) {
+func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *Interpreter, clearLocals bool) (res *Interpreter, err error) {
 	p := b.Layout.Payload
 	scripts := map[BloksScriptID]*BloksLambda{}
 	payloads := map[BloksPayloadID]*BloksBundleRef{}
+	values := map[BloksValueID]*BloksScriptNode{}
 	globals := map[BloksVariableID]*BloksScriptLiteral{}
 	locals := map[BloksVariableID]*BloksScriptLiteral{}
 	sessionStore := map[string]*BloksScriptLiteral{}
+	var navigated bool
 	if old != nil {
 		maps.Copy(scripts, old.Scripts)
 		maps.Copy(payloads, old.Payloads)
-		maps.Copy(globals, old.GlobalVars)
+		maps.Copy(values, old.Values)
+		if old.GlobalVars == nil {
+			old.GlobalVars = globals
+		} else {
+			globals = old.GlobalVars
+		}
 		maps.Copy(locals, old.LocalVars)
-		maps.Copy(sessionStore, old.SessionStore)
+		if old.SessionStore == nil {
+			old.SessionStore = sessionStore
+		} else {
+			sessionStore = old.SessionStore
+		}
+		globalsBackup := maps.Clone(globals)
+		sessionBackup := maps.Clone(sessionStore)
+		defer func() {
+			if err != nil && !navigated {
+				clear(globals)
+				maps.Copy(globals, globalsBackup)
+				clear(sessionStore)
+				maps.Copy(sessionStore, sessionBackup)
+			}
+		}()
 	}
 	for id, script := range p.Scripts {
 		scripts[id] = &BloksLambda{
@@ -95,6 +130,9 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 			Bundle: &payload.Contents,
 		}
 	}
+	for _, val := range p.Values {
+		values[val.ID] = &val.Expression.AST
+	}
 	for _, item := range p.Variables {
 		// Deal with the dynamic variables later
 		if item.Info.InitialScript != nil {
@@ -102,7 +140,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 		}
 		id := BloksVariableID(item.ID)
 		switch item.Type {
-		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets":
+		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets", "bloks_viewport_dimensions":
 			// Check if global var was already set
 			if globals[id] != nil {
 				break
@@ -123,6 +161,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 
 		Scripts:      scripts,
 		Payloads:     payloads,
+		Values:       values,
 		GlobalVars:   globals,
 		LocalVars:    locals,
 		SessionStore: sessionStore,
@@ -149,6 +188,9 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 		br.GetEncryptedMSISDN = func(ctx context.Context, name string, flag bool) (string, error) {
 			return "", nil
 		}
+	}
+	if br.DeviceEmails == nil {
+		br.DeviceEmails = []*BloksScriptLiteral{}
 	}
 	if br.SignRequestData == nil {
 		br.SignRequestData = func(ctx context.Context, data any) (any, error) {
@@ -181,7 +223,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 		}
 	}
 	if br.DisplayNewScreen == nil {
-		br.DisplayNewScreen = func(ctx context.Context, name string, bb *BloksBundle) error {
+		br.DisplayNewScreen = func(ctx context.Context, name, tag string, bb *BloksBundle) error {
 			return fmt.Errorf("unhandled new screen %s", name)
 		}
 	}
@@ -191,7 +233,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 		}
 	}
 	if br.StartTimer == nil {
-		br.StartTimer = func(name string, interval time.Duration, callback func() error) error {
+		br.StartTimer = func(name string, interval time.Duration, callback func(context.Context) error) error {
 			return fmt.Errorf("unhandled timer %s", name)
 		}
 	}
@@ -215,10 +257,28 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 			return fmt.Errorf("unhandled screen pop")
 		}
 	}
+	if br.UnwindToScreen == nil {
+		br.UnwindToScreen = func(_ context.Context, tag string) error {
+			return fmt.Errorf("unhandled screen unwind to %s", tag)
+		}
+	}
 	if br.HandleVariableChange == nil {
 		br.HandleVariableChange = func(ctx context.Context, name string, value *BloksScriptLiteral) error {
 			return nil
 		}
+	}
+	if old != nil {
+		origDisplay := br.DisplayNewScreen
+		br.DisplayNewScreen = func(ctx context.Context, name, tag string, bb *BloksBundle) error {
+			err := origDisplay(ctx, name, tag, bb)
+			if err == nil {
+				navigated = true
+			}
+			return err
+		}
+		defer func() {
+			br.DisplayNewScreen = origDisplay
+		}()
 	}
 	for _, item := range p.Variables {
 		// We already handled the static variables
@@ -234,7 +294,7 @@ func NewInterpreter(ctx context.Context, b *BloksBundle, br *InterpBridge, old *
 		}
 		id := BloksVariableID(item.ID)
 		switch item.Type {
-		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets":
+		case "gs", "bloks_android_system_insets", "bloks_ios_view_insets", "bloks_viewport_dimensions":
 			if globals[id] != nil {
 				break
 			}
@@ -259,8 +319,10 @@ func (interp *Interpreter) MergeActionBundle(ctx context.Context, b *BloksBundle
 	}
 	interp.Scripts = newInterp.Scripts
 	interp.Payloads = newInterp.Payloads
+	interp.Values = newInterp.Values
 	interp.LocalVars = newInterp.LocalVars
 	interp.GlobalVars = newInterp.GlobalVars
+	interp.SessionStore = newInterp.SessionStore
 	return nil
 }
 
@@ -282,6 +344,21 @@ type interpCtx string
 const (
 	interpCtxArgs interpCtx = "args"
 )
+
+func (i *Interpreter) evaluateSecureNonceArgs(ctx context.Context, call *BloksScriptFuncall, count int) ([]string, error) {
+	args := make([]string, count)
+	for idx := range args {
+		if idx >= len(call.Args) {
+			break
+		}
+		value, err := i.Evaluate(ctx, &call.Args[idx])
+		if err != nil {
+			return nil, err
+		}
+		args[idx], _ = value.Value().(string)
+	}
+	return args, nil
+}
 
 func evalAs[T any](ctx context.Context, i *Interpreter, form *BloksScriptNode, where string) (T, error) {
 	var zero T
@@ -379,6 +456,41 @@ func findTreePropNode(
 		}
 	}
 	return nil, nil
+}
+
+func evalScreenTag(ctx context.Context, i *Interpreter, form *BloksScriptNode) string {
+	makeCall, ok := form.Content.(*BloksScriptFuncall)
+	if !ok || makeCall.Function != "bk.action.tree.Make" || len(makeCall.Args) < 1 || len(makeCall.Args)%2 != 1 {
+		return ""
+	}
+	treeID, err := evalAs[int64](ctx, i, &makeCall.Args[0], "tree.make")
+	if err != nil {
+		return ""
+	}
+	var tagAttr int64
+	switch treeID {
+	case 13647:
+		tagAttr = 40
+	case 13784:
+		tagAttr = 45
+	case 16237, 16338:
+		tagAttr = 38
+	default:
+		return ""
+	}
+	prop, err := findTreePropNode(ctx, i, form, tagAttr, "screen tag")
+	if err != nil || prop == nil {
+		return ""
+	}
+	if subCall, ok := prop.Content.(*BloksScriptFuncall); ok && subCall.Function == "bk.action.tree.Make" {
+		return ""
+	}
+	value, err := i.Evaluate(ctx, prop)
+	if err != nil || value == nil {
+		return ""
+	}
+	tag, _ := value.Value().(string)
+	return tag
 }
 
 func evalOptionalTreeStringProp(
@@ -537,15 +649,15 @@ func InterpBindArgs(ctx context.Context, args ...any) context.Context {
 }
 
 type checkpointsFlowErrorData struct {
-	URL                         string `json:"url"`
-	FlowID                      int64  `json:"flow_id"`
-	UID                         int64  `json:"uid"`
-	ShowNativeCheckpoints       bool   `json:"show_native_checkpoints"`
-	StartInternalWebviewFromURL bool   `json:"start_internal_webview_from_url"`
+	URL                         string      `json:"url"`
+	FlowID                      json.Number `json:"flow_id"`
+	UID                         json.Number `json:"uid"`
+	ShowNativeCheckpoints       bool        `json:"show_native_checkpoints"`
+	StartInternalWebviewFromURL bool        `json:"start_internal_webview_from_url"`
 }
 
 type checkpointsFlowError struct {
-	UID              int64                    `json:"uid"`
+	UID              json.Number              `json:"uid"`
 	Code             int                      `json:"code"`
 	Message          any                      `json:"message"`
 	ErrorUserTitle   string                   `json:"error_user_title"`
@@ -596,12 +708,17 @@ func getBloksType(lit *BloksScriptLiteral) (int64, error) {
 		return 7, nil
 	case *BloksLambda:
 		return 8, nil
+	case *BloksIllegalValue:
+		return 5, nil
 	}
 	// Native code would return 5 in this case
 	return -1, fmt.Errorf("unexpected bloks typecheck for %T", lit.Value())
 }
 
 func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*BloksScriptLiteral, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if lit, ok := form.Content.(*BloksScriptLiteral); ok {
 		return lit, nil
 	}
@@ -897,6 +1014,16 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, fmt.Errorf("no such script %q", name)
 		}
 		return BloksLiteralOf(script), nil
+	case "bk.action.bloks.GetValue":
+		name, err := evalAs[string](ctx, i, &call.Args[0], "getvalue")
+		if err != nil {
+			return nil, err
+		}
+		value := i.Values[BloksValueID(name)]
+		if value == nil {
+			return nil, fmt.Errorf("no such value %q", name)
+		}
+		return i.Evaluate(context.WithValue(ctx, interpCtxArgs, make([]*BloksScriptLiteral, maxInterpArgs)), value)
 	case "bk.action.bloks.WriteLocalState":
 		varname, err := evalAs[string](ctx, i, &call.Args[0], "writelocalstate")
 		if err != nil {
@@ -1060,6 +1187,19 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		}
 		dict[key] = val
 		return BloksNothing, nil
+	case "bk.action.mins.ContainerClone":
+		container, err := i.Evaluate(ctx, &call.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		switch val := container.Value().(type) {
+		case map[string]*BloksScriptLiteral:
+			return BloksLiteralOf(maps.Clone(val)), nil
+		case []*BloksScriptLiteral:
+			return BloksLiteralOf(slices.Clone(val)), nil
+		default:
+			return nil, fmt.Errorf("expected array or map in containerclone, got %T", container.Value())
+		}
 	case "bk.action.array.Length":
 		arr, err := evalAs[[]*BloksScriptLiteral](ctx, i, &call.Args[0], "array.length")
 		if err != nil {
@@ -1093,6 +1233,56 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		default:
 			return nil, fmt.Errorf("expected array or map in array.get, got %T", mapping.Value())
 		}
+	case "bk.action.array.Slice":
+		arr, err := evalAs[[]*BloksScriptLiteral](ctx, i, &call.Args[0], "array.slice")
+		if err != nil {
+			return nil, err
+		}
+		length := int64(len(arr))
+		start, err := evalAs[int64](ctx, i, &call.Args[1], "array.slice")
+		if err != nil {
+			return nil, err
+		}
+		end := length
+		if len(call.Args) > 2 {
+			endVal, err := i.Evaluate(ctx, &call.Args[2])
+			if err != nil {
+				return nil, err
+			}
+			if endVal.Value() != nil {
+				var ok bool
+				end, ok = endVal.Value().(int64)
+				if !ok {
+					return nil, fmt.Errorf("expected int64 in array.slice, got %T", endVal.Value())
+				}
+			}
+		}
+		clamp := func(idx int64) int64 {
+			if idx < 0 {
+				idx += length
+			}
+			return min(max(idx, 0), length)
+		}
+		start, end = clamp(start), clamp(end)
+		results := []*BloksScriptLiteral{}
+		if start < end {
+			results = append(results, arr[start:end]...)
+		}
+		return BloksLiteralOf(results), nil
+	case "bk.action.array.Concat":
+		results := []*BloksScriptLiteral{}
+		for _, arg := range call.Args {
+			val, err := i.Evaluate(ctx, &arg)
+			if err != nil {
+				return nil, err
+			}
+			if arr, ok := val.Value().([]*BloksScriptLiteral); ok {
+				results = append(results, arr...)
+			} else {
+				results = append(results, val)
+			}
+		}
+		return BloksLiteralOf(results), nil
 	case "bk.action.array.Map":
 		arr, err := evalAs[[]*BloksScriptLiteral](ctx, i, &call.Args[0], "array.map")
 		if err != nil {
@@ -1151,13 +1341,44 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			}
 		}
 		return BloksLiteralOf(results), nil
+	case "bk.action.map.Filter":
+		dict, err := evalAs[map[string]*BloksScriptLiteral](ctx, i, &call.Args[0], "map.filter")
+		if err != nil {
+			return nil, err
+		}
+		callback, err := evalAs[*BloksLambda](ctx, i, &call.Args[1], "map.filter")
+		if err != nil {
+			return nil, err
+		}
+		results := map[string]*BloksScriptLiteral{}
+		for _, key := range slices.Sorted(maps.Keys(dict)) {
+			include, err := i.Evaluate(ctx, &BloksScriptNode{
+				Content: &BloksScriptFuncall{
+					Function: "bk.action.core.Apply",
+					Args: []BloksScriptNode{{
+						Content: BloksLiteralOf(callback),
+					}, {
+						Content: BloksLiteralOf(key),
+					}, {
+						Content: dict[key],
+					}},
+				},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("filter key %s: %w", key, err)
+			}
+			if include.IsTruthy() {
+				results[key] = dict[key]
+			}
+		}
+		return BloksLiteralOf(results), nil
 	case "bk.action.map.Keys":
 		dict, err := evalAs[map[string]*BloksScriptLiteral](ctx, i, &call.Args[0], "map.keys")
 		if err != nil {
 			return nil, err
 		}
 		keys := []*BloksScriptLiteral{}
-		for key := range dict {
+		for _, key := range slices.Sorted(maps.Keys(dict)) {
 			keys = append(keys, BloksLiteralOf(key))
 		}
 		return BloksLiteralOf(keys), nil
@@ -1167,8 +1388,8 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, err
 		}
 		vals := []*BloksScriptLiteral{}
-		for _, val := range dict {
-			vals = append(vals, val)
+		for _, key := range slices.Sorted(maps.Keys(dict)) {
+			vals = append(vals, dict[key])
 		}
 		return BloksLiteralOf(vals), nil
 	case "ig.action.IsDarkModeEnabled", "fb.action.IsDarkModeEnabled":
@@ -1237,6 +1458,26 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			result = append(result, BloksLiteralOf(nonce))
 		}
 		return BloksLiteralOf(result), nil
+	case "bk.action.ig.protection.WriteSecureNonce":
+		args, err := i.evaluateSecureNonceArgs(ctx, call, 3)
+		if err != nil {
+			return nil, err
+		}
+		if i.Bridge.WriteSecureNonce != nil && args[0] != "" && args[1] != "" {
+			i.Bridge.WriteSecureNonce(ctx, args[1], args[2], args[0])
+		}
+		return BloksLiteralOf(nil), nil
+	case "bk.action.ig.protection.DeleteSecureNonce":
+		args, err := i.evaluateSecureNonceArgs(ctx, call, 2)
+		if err != nil {
+			return nil, err
+		}
+		if i.Bridge.DeleteSecureNonce != nil && args[0] != "" && args[1] != "" {
+			i.Bridge.DeleteSecureNonce(ctx, args[0], args[1])
+		}
+		return BloksLiteralOf(nil), nil
+	case "bk.action.ig.protection.FetchSecureNoncesFromServer":
+		return BloksLiteralOf(nil), nil
 	case "bk.action.ref.Make":
 		// Technically the way we are handling refs here is totally wrong, since they are
 		// supposed to be actual objects and not just transparent macro-like forms, but I
@@ -1556,11 +1797,12 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		if err != nil {
 			return nil, err
 		}
+		tag := evalScreenTag(ctx, i, &call.Args[0])
 		bundle, err := evalAs[*BloksBundleRef](ctx, i, &call.Args[1], "opensyncscreen")
 		if err != nil {
 			return nil, err
 		}
-		err = i.Bridge.DisplayNewScreen(ctx, name, bundle.Bundle)
+		err = i.Bridge.DisplayNewScreen(ctx, name, tag, bundle.Bundle)
 		if err != nil {
 			return nil, err
 		}
@@ -1574,12 +1816,26 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		if bundle == nil {
 			return nil, fmt.Errorf("no such payload %q", name)
 		}
+		if len(call.Args) > 1 {
+			refs, err := i.Evaluate(ctx, &call.Args[1])
+			if err != nil {
+				return nil, err
+			}
+			refMap, ok := refs.Value().(map[string]*BloksScriptLiteral)
+			if !ok && refs.Value() != nil {
+				return nil, fmt.Errorf("expected map in getpayload, got %T", refs.Value())
+			}
+			for varname, value := range refMap {
+				i.GlobalVars[BloksVariableID(varname)] = value
+			}
+		}
 		return BloksLiteralOf(bundle), nil
 	case "bk.action.cds.PushScreen":
 		name, err := evalTreeProp35(ctx, i, &call.Args[0], "pushscreen")
 		if err != nil {
 			return nil, err
 		}
+		tag := evalScreenTag(ctx, i, &call.Args[0])
 		params, err := evalAs[map[string]*BloksScriptLiteral](ctx, i, &call.Args[2], "pushscreen")
 		if err != nil {
 			return nil, err
@@ -1596,7 +1852,7 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		if err != nil {
 			return nil, err
 		}
-		err = i.Bridge.DisplayNewScreen(ctx, name, page)
+		err = i.Bridge.DisplayNewScreen(ctx, name, tag, page)
 		if err != nil {
 			return nil, err
 		}
@@ -1650,7 +1906,7 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		if err != nil {
 			return nil, err
 		}
-		err = i.Bridge.StartTimer(name, time.Duration(interval)*time.Millisecond, func() error {
+		err = i.Bridge.StartTimer(name, time.Duration(interval)*time.Millisecond, func(ctx context.Context) error {
 			_, err := i.Evaluate(ctx, &BloksScriptNode{
 				Content: &BloksScriptFuncall{
 					Function: "bk.action.core.Apply",
@@ -1665,15 +1921,21 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, err
 		}
 		return BloksNothing, nil
-	case "bk.action.timer.Cancel":
-		// Args are (timer context, name), the first of which we have no use for.
-		name, err := evalAs[string](ctx, i, &call.Args[1], "timer.cancel")
+	case "bk.action.timer.Cancel", "bk.action.timer.Stop":
+		name, err := evalAs[string](ctx, i, &call.Args[len(call.Args)-1], "timer.cancel")
 		if err != nil {
 			return nil, err
 		}
 		err = i.Bridge.CancelTimer(name)
 		if err != nil {
 			return nil, err
+		}
+		return BloksNothing, nil
+	case "bk.action.caa.ShowLoggedInResetPassword", "bk.action.caa.ShowLoggedInResetPasswordV2":
+		if i.Bridge.ShowLoggedInResetPassword != nil {
+			if err := i.Bridge.ShowLoggedInResetPassword(ctx); err != nil {
+				return nil, err
+			}
 		}
 		return BloksNothing, nil
 	case "bk.action.caa.PresentCheckpointsFlow":
@@ -1686,7 +1948,16 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		if err != nil {
 			return nil, err
 		}
-		return nil, CheckpointError{fmt.Errorf("%s: %s", flow.Error.ErrorUserTitle, flow.Error.ErrorUserMessage)}
+		uid, _ := flow.Error.ErrorData.UID.Int64()
+		if uid == 0 {
+			uid, _ = flow.Error.UID.Int64()
+		}
+		return nil, CheckpointError{
+			error:                       fmt.Errorf("%s: %s", flow.Error.ErrorUserTitle, flow.Error.ErrorUserMessage),
+			URL:                         flow.Error.ErrorData.URL,
+			UID:                         uid,
+			StartInternalWebviewFromURL: flow.Error.ErrorData.StartInternalWebviewFromURL,
+		}
 	case "ig.action.cdsdialog.OpenDialog":
 		if len(call.Args) < 1 {
 			return nil, fmt.Errorf("instagram dialog has no model argument")
@@ -1714,13 +1985,45 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, err
 		}
 		return BloksNothing, nil
+	case "bk.action.cds.UnwindToScreen":
+		if len(call.Args) < 1 {
+			return nil, fmt.Errorf("unwind to screen has no screen id argument")
+		}
+		tag, err := evalAs[string](ctx, i, &call.Args[0], "unwind to screen")
+		if err != nil {
+			return nil, err
+		}
+		if err = i.Bridge.UnwindToScreen(ctx, tag); err != nil {
+			return nil, err
+		}
+		return BloksNothing, nil
 	case "bk.action.dialog.OpenDialog":
 		msg, err := evalTreeProp35(ctx, i, &call.Args[0], "opendialog")
 		if err != nil {
 			return nil, err
 		}
 		return nil, fmt.Errorf("%s", msg)
-	case "bk.action.callback.MakeWithScopeOnly":
+	case "bk.action.callback.Apply":
+		if len(call.Args) < 1 {
+			return nil, fmt.Errorf("callback.Apply needs a callback")
+		}
+		callback, err := i.Evaluate(ctx, &call.Args[0])
+		if err != nil {
+			return nil, err
+		}
+		if callback.Value() == nil {
+			return BloksNothing, nil
+		}
+		if _, ok := callback.Value().(*BloksLambda); !ok {
+			return nil, fmt.Errorf("callback.Apply expected a callback, got %T", callback.Value())
+		}
+		return i.Evaluate(ctx, &BloksScriptNode{
+			Content: &BloksScriptFuncall{
+				Function: "bk.action.core.Apply",
+				Args:     append([]BloksScriptNode{{Content: callback}}, call.Args[1:]...),
+			},
+		})
+	case "bk.action.callback.Make", "bk.action.callback.MakeWithScopeOnly", "dyw":
 		return i.Evaluate(ctx, &call.Args[0])
 	case "bk.action.session_store.Get":
 		return BloksLiteralOf(i.SessionStore), nil
@@ -1742,7 +2045,7 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		if err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("%s", msg)
+		return nil, ToastError{fmt.Errorf("%s", msg)}
 	case "bk.action.navigation.OpenUrl", "bk.action.navigation.OpenUrlV2", "bk.action.OpenUniversalLink":
 		// V2 has a second argument which is always null in the flows we see,
 		// presumably some kind of navigation options.
@@ -1760,6 +2063,8 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 			return nil, err
 		}
 		return BloksNothing, i.Bridge.OpenURL(url)
+	case "bk.action.caa.GetAppBuildType":
+		return BloksLiteralOf("release"), nil
 	case "bk.action.caa.GenerateUUID":
 		// This may be wrong, just guessed the implementation based on the function name, it seems to work
 		return BloksLiteralOf(uuid.New().String()), nil
@@ -1850,7 +2155,8 @@ func (i *Interpreter) Evaluate(ctx context.Context, form *BloksScriptNode) (*Blo
 		"bk.action.caa.reg.SaveCachedInfo",
 		"bk.action.textinput.SetTextV2",
 		"bk.action.caa.reg.SaveMachineID",
-		"bk.action.caa.ShowLoggedInResetPassword":
+		"bk.action.caa.reg.ClearWACode",
+		"bk.action.caa.PerformAttestation":
 		return BloksNothing, nil
 	}
 	return nil, fmt.Errorf("unimplemented function %s (%d args)", call.Function, len(call.Args))

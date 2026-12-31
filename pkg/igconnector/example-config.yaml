@@ -4,11 +4,6 @@
 #  .ID - The internal user ID of the user.
 displayname_template: '{{or .DisplayName .Username "Unknown user"}}'
 
-# Static proxy address (HTTP or SOCKS5) for connecting to Instagram.
-proxy:
-# HTTP endpoint to request new proxy address from, for dynamically assigned proxies.
-# The endpoint must return a JSON body with a string field called proxy_url.
-get_proxy_from:
 # Should media be proxied too?
 proxy_media: false
 # Should other traffic, not configured here, be proxied?
@@ -44,3 +39,6 @@ thread_backfill:
   batch_count: 0
   # Delay between fetching each batch of threads (to avoid rate limiting)
   batch_delay: 2s
+  # Maximum number of logins running the full thread backfill at once in this process (0 for no limit).
+  # New logins start right away without waiting for the limit.
+  max_concurrent: 0

@@ -25,7 +25,7 @@ func TestMatrixLocationIsSentToInstagramAsTextWithMapLink(t *testing.T) {
 		MsgType: event.MsgLocation,
 		Body:    "Cafe Example",
 		GeoURI:  "geo:52.500000,13.400000",
-	}, nil, 77, false, portal)
+	}, nil, 77, false, portal, "")
 	if err != nil {
 		t.Fatalf("a location must be sent: %v", err)
 	}

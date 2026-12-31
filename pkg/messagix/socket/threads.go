@@ -181,7 +181,28 @@ func (t *UpdatePollTask) GetLabel() string {
 }
 
 func (t *UpdatePollTask) Create() (any, string) {
+	if t.AddedOptions == nil {
+		t.AddedOptions = []map[string]int{}
+	}
+	if t.SelectedOptions == nil {
+		t.SelectedOptions = []int64{}
+	}
 	return t, "poll_update"
+}
+
+type PollPointQueryTask struct {
+	ThreadKey int64 `json:"thread_key"`
+	PollID    int64 `json:"poll_id"`
+	SyncGroup int64 `json:"sync_group"`
+	IsCMPoll  int64 `json:"is_cm_poll"`
+}
+
+func (t *PollPointQueryTask) GetLabel() string {
+	return TaskLabels["PollPointQueryTask"]
+}
+
+func (t *PollPointQueryTask) Create() (any, string) {
+	return t, "poll_point_query"
 }
 
 type ThreadMarkReadTask struct {
@@ -233,6 +254,22 @@ func (t *MuteThreadTask) Create() (any, string) {
 	return t, strconv.FormatInt(t.ThreadKey, 10)
 }
 
+type MuteCallsFromThreadTask struct {
+	ThreadKey             int64  `json:"thread_key"`
+	MailboxType           int64  `json:"mailbox_type"`
+	MuteCallsExpireTimeMS int64  `json:"mute_calls_expire_time_ms"`
+	RequestID             string `json:"request_id"`
+	SyncGroup             int64  `json:"sync_group"`
+}
+
+func (t *MuteCallsFromThreadTask) GetLabel() string {
+	return TaskLabels["MuteCallsFromThreadTask"]
+}
+
+func (t *MuteCallsFromThreadTask) Create() (any, string) {
+	return t, strconv.FormatInt(t.ThreadKey, 10)
+}
+
 type RenameThreadTask struct {
 	ThreadKey  int64  `json:"thread_key"`
 	ThreadName string `json:"thread_name"`
@@ -249,7 +286,7 @@ func (t *RenameThreadTask) Create() (any, string) {
 
 type SetThreadImageTask struct {
 	ThreadKey int64 `json:"thread_key"`
-	ImageID   int64 `json:"image_id"`
+	ImageID   int64 `json:"image_id,omitempty"`
 	SyncGroup int64 `json:"sync_group"` // 1
 }
 
@@ -291,6 +328,7 @@ func (t *UpdateAdminTask) Create() (any, string) {
 type RemoveParticipantTask struct {
 	ThreadID  int64 `json:"thread_id"`
 	ContactID int64 `json:"contact_id"`
+	SyncGroup int64 `json:"sync_group"`
 }
 
 func (t *RemoveParticipantTask) GetLabel() string {
@@ -480,4 +518,20 @@ func (t *CommunityThreadHoleDetection) GetLabel() string {
 
 func (t *CommunityThreadHoleDetection) Create() (any, string) {
 	return t, fmt.Sprintf("cm_thread_hole_detection%d", t.ThreadID)
+}
+
+type ReportThreadViewOpenTask struct {
+	ThreadKey                 int64   `json:"thread_key"`
+	IsStale                   bool    `json:"is_stale"`
+	ClientSeqID               int64   `json:"client_seq_id"`
+	SyncParamsEncoded         *string `json:"sync_params_encoded"`
+	ClientLastSyncTimestampMs *int64  `json:"client_last_sync_timestamp_ms"`
+}
+
+func (t *ReportThreadViewOpenTask) GetLabel() string {
+	return TaskLabels["ReportThreadViewOpen"]
+}
+
+func (t *ReportThreadViewOpenTask) Create() (any, string) {
+	return t, fmt.Sprintf("report_thread_view_open_%d", t.ThreadKey)
 }

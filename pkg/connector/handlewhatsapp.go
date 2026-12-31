@@ -1,10 +1,14 @@
 package connector
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -15,6 +19,7 @@ import (
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/mautrix-meta/pkg/metaid"
+	"go.mau.fi/mautrix-meta/pkg/msgconv"
 )
 
 func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
@@ -31,6 +36,11 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 			Any("ig_transport", evt.IGTransport).
 			Any("payload", evt.Message).
 			Msg("Received WhatsApp message")
+		if armadillo, ok := evt.Message.(*waArmadilloApplication.Armadillo); ok && evt.Info.IsFromMe {
+			if metadataSync := armadillo.GetPayload().GetApplicationData().GetMetadataSync(); metadataSync != nil {
+				return m.handleWAMetadataSync(metadataSync)
+			}
+		}
 		if !m.Main.Bridge.QueueRemoteEvent(m.UserLogin, &EnsureWAChatStateEvent{JID: evt.Info.Chat, m: m}).Success {
 			return false
 		}
@@ -75,6 +85,8 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 		}
 		m.noteActivity(receipt)
 		return m.Main.Bridge.QueueRemoteEvent(m.UserLogin, receipt).Success
+	case *events.FBCallEvent:
+		return m.handleWAFBCall(evt)
 	case *events.OfflineSyncPreview:
 		m.connectBackgroundWAEventCount.Store(uint32(evt.Messages))
 	case *events.OfflineSyncCompleted:
@@ -83,8 +95,9 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 	case *events.Connected:
 		log.Debug().Msg("Connected to WhatsApp socket")
 		m.e2eeConnectWaiter.Set()
+		m.e2eeLogoutRetried.Store(false)
 		m.waState = status.BridgeState{StateEvent: status.StateConnected}
-		m.UserLogin.BridgeState.Send(m.waState)
+		m.sendBridgeState(m.waState)
 		if m.waLastPresence == waTypes.PresenceAvailable {
 			go func() {
 				err := m.updateWAPresence(m.Main.Bridge.BackgroundCtx, waTypes.PresenceAvailable)
@@ -100,7 +113,7 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 			StateEvent: status.StateTransientDisconnect,
 			Error:      WADisconnected,
 		}
-		m.UserLogin.BridgeState.Send(m.waState)
+		m.sendBridgeState(m.waState)
 	case *events.CATRefreshError:
 		if errors.Is(evt.Error, types.ErrPleaseReloadPage) && m.canReconnect() {
 			log.Err(evt.Error).Msg("Got CATRefreshError, reloading page")
@@ -112,17 +125,24 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 			Error:      WACATError,
 			Message:    evt.PermanentDisconnectDescription(),
 		}
-		m.UserLogin.BridgeState.Send(m.waState)
+		m.sendBridgeState(m.waState)
 		if m.canReconnect() {
 			go m.FullReconnect()
+		} else {
+			m.scheduleE2EEReconnect()
 		}
 	case events.PermanentDisconnect:
+		retryE2EE := false
 		switch e := evt.(type) {
 		case *events.LoggedOut:
 			if e.Reason == events.ConnectFailureLoggedOut && !e.OnConnect && m.canReconnect() {
 				m.resetWADevice()
 				log.Debug().Msg("Doing full reconnect after WhatsApp 401 error")
 				go m.FullReconnect()
+			} else if !m.e2eeLogoutRetried.Swap(true) {
+				// Each retry registers a new device, so only retry once per connection.
+				m.resetWADevice()
+				retryE2EE = true
 			}
 		case *events.ConnectFailure:
 			if e.Reason == events.ConnectFailureNotFound {
@@ -145,6 +165,8 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 				// WhatsApp 400 errors have been observed after outages, likely caused by the CAT being somehow wrong, do a full reconnect to get a new one
 				log.Debug().Msg("Doing full reconnect after WhatsApp 400 error")
 				go m.FullReconnect()
+			} else {
+				retryE2EE = true
 			}
 		}
 
@@ -153,7 +175,10 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 			Error:      WAPermanentError,
 			Message:    evt.PermanentDisconnectDescription(),
 		}
-		m.UserLogin.BridgeState.Send(m.waState)
+		m.sendBridgeState(m.waState)
+		if retryE2EE {
+			m.scheduleE2EEReconnect()
+		}
 	case *events.GroupInfo, *events.Picture:
 		if change := m.waChatInfoEvent(rawEvt); change != nil {
 			m.UserLogin.QueueRemoteEvent(change)
@@ -211,4 +236,76 @@ func (m *MetaClient) handleWAChatPresence(ctx context.Context, evt *events.ChatP
 	}
 	m.noteActivity(typing)
 	m.UserLogin.QueueRemoteEvent(typing)
+}
+
+func (m *MetaClient) handleWAMetadataSync(sync *waArmadilloApplication.Armadillo_ApplicationData_MetadataSyncNotification) bool {
+	log := m.UserLogin.Log
+	for _, action := range sync.GetActions() {
+		chatAction := action.GetChatAction()
+		if chatAction.GetChatDelete() == nil {
+			log.Debug().Type("action_type", action.GetActionType()).Msg("Ignoring unsupported metadata sync action")
+			continue
+		}
+		chatID := chatAction.GetChatID()
+		if !strings.ContainsRune(chatID, '@') {
+			chatID += "@" + waTypes.MessengerServer
+		}
+		chatJID, err := waTypes.ParseJID(chatID)
+		if err != nil {
+			log.Warn().Err(err).Str("chat_id", chatAction.GetChatID()).Msg("Failed to parse chat ID in metadata sync chat delete")
+			continue
+		}
+		log.Debug().Stringer("chat_jid", chatJID).Msg("Handling chat delete from metadata sync")
+		if !m.Main.Bridge.QueueRemoteEvent(m.UserLogin, &simplevent.ChatDelete{
+			EventMeta: simplevent.EventMeta{
+				Type:      bridgev2.RemoteEventChatDelete,
+				PortalKey: m.makeWAPortalKey(chatJID),
+			},
+			OnlyForMe: true,
+		}).Success {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *MetaClient) handleWAFBCall(evt *events.FBCallEvent) bool {
+	if evt.EventType != "missed" && evt.EventType != "ended" {
+		return true
+	}
+	if !m.Main.Bridge.QueueRemoteEvent(m.UserLogin, &EnsureWAChatStateEvent{JID: evt.Chat, m: m}).Success {
+		return false
+	}
+	return m.Main.Bridge.QueueRemoteEvent(m.UserLogin, &simplevent.Message[*events.FBCallEvent]{
+		EventMeta: simplevent.EventMeta{
+			Type:        bridgev2.RemoteEventMessage,
+			PortalKey:   m.makeWAPortalKey(evt.Chat),
+			Sender:      m.makeWAEventSender(evt.Actor),
+			Timestamp:   evt.Timestamp,
+			StreamOrder: evt.Timestamp.UnixMilli(),
+		},
+		ID:                 metaid.MakeWAMessageID(evt.Chat, evt.Actor, "call-"+cmp.Or(evt.ParentID, evt.ID)),
+		Data:               evt,
+		ConvertMessageFunc: convertWAFBCall,
+	}).Success
+}
+
+func convertWAFBCall(_ context.Context, _ *bridgev2.Portal, _ bridgev2.MatrixAPI, evt *events.FBCallEvent) (*bridgev2.ConvertedMessage, error) {
+	video := evt.CallType == "video"
+	var body string
+	if evt.EventType == "ended" {
+		body = "Audio call"
+		if video {
+			body = "Video call"
+		}
+		seconds := int(evt.Duration.Seconds())
+		if seconds >= 3600 {
+			body = fmt.Sprintf("%s (%d:%02d:%02d)", body, seconds/3600, seconds/60%60, seconds%60)
+		} else {
+			body = fmt.Sprintf("%s (%d:%02d)", body, seconds/60, seconds%60)
+		}
+	}
+	return &bridgev2.ConvertedMessage{
+		Parts: []*bridgev2.ConvertedMessagePart{msgconv.CallLogToMatrix(body, video, evt.EventType == "missed")},
+	}, nil
 }

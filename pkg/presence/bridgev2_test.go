@@ -3,6 +3,7 @@ package presence
 import (
 	"context"
 	"encoding/json"
+	"gopkg.in/yaml.v3"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/event"
 )
@@ -43,7 +45,12 @@ func TestGhostPresenceRequestHasNoStatusMsg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ghost := &bridgev2.Ghost{Intent: &matrix.ASIntent{Matrix: as.NewIntentAPI("meta_123")}}
+	cfg := &bridgeconfig.Config{}
+	cfg.Homeserver.Domain = "example.com"
+	if err = yaml.Unmarshal([]byte(`username_template: "meta_{{.}}"`), &cfg.AppService); err != nil {
+		t.Fatal(err)
+	}
+	ghost := &bridgev2.Ghost{Intent: (&matrix.Connector{AS: as, Config: cfg}).GhostIntent("123")}
 
 	for _, p := range []event.Presence{event.PresenceOnline, event.PresenceOffline} {
 		if err = SetGhostPresence(context.Background(), ghost, p); err != nil {

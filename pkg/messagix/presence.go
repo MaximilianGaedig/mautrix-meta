@@ -114,7 +114,7 @@ func (c *Client) StartPresenceStream(ctx context.Context) error {
 		GetCookies: func() string {
 			return c.GetCookies().String()
 		},
-		OnConnect: func(ctx context.Context, _ func(error)) error {
+		OnConnect: func(ctx context.Context, _ *dgw.Socket, _ func(error)) error {
 			return c.onPresenceSocketConnect(ctx, pc)
 		},
 		Origin:         c.GetEndpoint("base_url"),
@@ -260,7 +260,7 @@ func (c *Client) onPresenceSocketConnect(ctx context.Context, pc *presenceClient
 		FrameHandler: func(ctx context.Context, frame []byte) error {
 			return c.handlePresenceFrame(ctx, pc, frame)
 		},
-		OnClose: func() {
+		OnClose: func(dgw.EndOfDataReason) {
 			zerolog.Ctx(ctx).Debug().Msg("Presence stream closed by server")
 			pc.socket.ForceReconnect()
 		},

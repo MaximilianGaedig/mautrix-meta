@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"io/fs"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/dbutil"
 	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 )
 
 var migrationHeader = regexp.MustCompile(`^-- (?:v0 -> )?v(\d+)[ :]`)
@@ -143,30 +145,74 @@ func tableExists(t *testing.T, ctx context.Context, db *MetaDB, name string) boo
 	return exists
 }
 
-// The live database before MEO-199: 15-polls ran as v15 inside meta_version, and upstream's
-// 15-thread-cutover and 16-refresh-cutover-cache never ran. After the upgrade it must be on
-// upstream's numbering, with upstream's migrations applied and the poll rows kept.
-func TestLegacyV15DatabaseMovesToUpstreamNumbering(t *testing.T) {
-	base, ctx := newTestDB(t)
-	db := upgraded(t, ctx, base)
-	// Rebuild the legacy state from the upgraded one.
-	mustExec(t, ctx, db, "DROP TABLE IF EXISTS "+forkVersionTable)
-	mustExec(t, ctx, db, "DROP TABLE meta_thread_cutover")
-	mustExec(t, ctx, db, "UPDATE meta_version SET version = 15, compat = 11")
-	mustExec(t, ctx, db, "INSERT INTO meta_poll (bridge_id, poll_id, thread_key, message_id) VALUES ('meta', 1, 2, '$poll')")
+// The fork's poll table as it is on the live server, with one row.
+const forkPollTable = `
+CREATE TABLE meta_poll (
+    bridge_id  TEXT   NOT NULL,
+    poll_id    BIGINT NOT NULL,
+    thread_key BIGINT NOT NULL,
+    message_id TEXT   NOT NULL,
+    PRIMARY KEY (bridge_id, poll_id)
+)`
 
-	db = upgraded(t, ctx, base)
-	if v, c := versionOf(t, ctx, db, "meta_version"); v != 16 || c != 11 {
-		t.Errorf("meta_version = v%d (compat v%d), want upstream's v16 (compat v11)", v, c)
+// oldDB builds a database as a fork build before upstream's v17 left it: upstream's v16 schema
+// (testdata/v16), the fork's poll table, and meta_version at the given number.
+func oldDB(t *testing.T, ctx context.Context, base *dbutil.Database, version int) *MetaDB {
+	t.Helper()
+	db := New("meta", base, zerolog.Nop())
+	v16 := dbutil.BuildUpgradeTable().WithFS(os.DirFS("testdata/v16").(upgradeFS)).Finish()
+	if err := base.Child("meta_version", v16, db.Database.Log).Upgrade(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, ctx, db, forkPollTable)
+	mustExec(t, ctx, db, "INSERT INTO meta_poll (bridge_id, poll_id, thread_key, message_id) VALUES ('meta', 1, 2, '$poll')")
+	mustExec(t, ctx, db, "UPDATE meta_version SET version = $1, compat = 11", version)
+	return db
+}
+
+func checkMoved(t *testing.T, ctx context.Context, db *MetaDB) {
+	t.Helper()
+	if v, c := versionOf(t, ctx, db, "meta_version"); v != len(table) || c != 11 {
+		t.Errorf("meta_version = v%d (compat v%d), want v%d (compat v11)", v, c, len(table))
 	}
 	if v, _ := versionOf(t, ctx, db, forkVersionTable); v != 1 {
 		t.Errorf("%s = v%d, want v1", forkVersionTable, v)
 	}
+	var msg string
+	if err := db.QueryRow(ctx, "SELECT message_id FROM mxg_meta_poll WHERE poll_id = 1").Scan(&msg); err != nil || msg != "$poll" {
+		t.Errorf("poll row lost: %q, %v", msg, err)
+	}
+	// meta_poll is now upstream's table.
+	if err := db.PutPollMessage(ctx, networkid.PortalKey{ID: "2"}, 9, 9); err == nil {
+		t.Error("expected upstream's foreign keys to reject a poll of an unknown message")
+	} else if strings.Contains(err.Error(), "no column") || strings.Contains(err.Error(), "no such") {
+		t.Errorf("meta_poll is not upstream's table: %v", err)
+	}
+}
+
+// The live database on 31.12: meta_version 16, the fork's own line at 1. Upstream's v18 creates a
+// meta_poll of its own, so without moving the fork's out of the way the bridge cannot start.
+func TestLiveForkPollTableMakesWayForUpstreams(t *testing.T) {
+	base, ctx := newTestDB(t)
+	db := oldDB(t, ctx, base, 16)
+	mustExec(t, ctx, db, "CREATE TABLE "+forkVersionTable+" (version INTEGER, compat INTEGER)")
+	mustExec(t, ctx, db, "INSERT INTO "+forkVersionTable+" (version, compat) VALUES (1, 1)")
+
+	checkMoved(t, ctx, upgraded(t, ctx, base))
+	upgraded(t, ctx, base) // a second start changes nothing and does not fail
+}
+
+// The database before MEO-199: 15-polls ran as v15 inside meta_version, and upstream's
+// 15-thread-cutover and 16-refresh-cutover-cache never ran.
+func TestLegacyV15DatabaseMovesToUpstreamNumbering(t *testing.T) {
+	base, ctx := newTestDB(t)
+	db := oldDB(t, ctx, base, 15)
+	mustExec(t, ctx, db, "DROP TABLE meta_thread_cutover")
+
+	db = upgraded(t, ctx, base)
+	checkMoved(t, ctx, db)
 	if !tableExists(t, ctx, db, "meta_thread_cutover") {
 		t.Error("upstream's 15-thread-cutover did not run")
-	}
-	if _, msg, err := db.GetPoll(ctx, 1); err != nil || msg != "$poll" {
-		t.Errorf("poll row lost: %q, %v", msg, err)
 	}
 }
 
@@ -174,17 +220,9 @@ func TestLegacyV15DatabaseMovesToUpstreamNumbering(t *testing.T) {
 // may run twice, and the numbering must come back to upstream's.
 func TestLegacyV17DatabaseMovesToUpstreamNumbering(t *testing.T) {
 	base, ctx := newTestDB(t)
-	db := upgraded(t, ctx, base)
-	mustExec(t, ctx, db, "DROP TABLE IF EXISTS "+forkVersionTable)
-	mustExec(t, ctx, db, "UPDATE meta_version SET version = 17, compat = 11")
+	oldDB(t, ctx, base, 17)
 
-	db = upgraded(t, ctx, base)
-	if v, _ := versionOf(t, ctx, db, "meta_version"); v != 16 {
-		t.Errorf("meta_version = v%d, want upstream's v16", v)
-	}
-	if v, _ := versionOf(t, ctx, db, forkVersionTable); v != 1 {
-		t.Errorf("%s = v%d, want v1", forkVersionTable, v)
-	}
+	checkMoved(t, ctx, upgraded(t, ctx, base))
 }
 
 func withExtraFile(t *testing.T, base fs.FS, name, content string) fstest.MapFS {

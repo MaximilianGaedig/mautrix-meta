@@ -5,11 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/jsontime"
+	"go.mau.fi/util/ptr"
+	"go.mau.fi/whatsmeow"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -44,16 +50,23 @@ func (m *MetaConnector) Download(ctx context.Context, mediaID networkid.MediaID,
 	if err != nil {
 		return nil, err
 	} else if msg == nil {
-		return nil, fmt.Errorf("message not found")
+		return nil, bridgev2.ErrDirectMediaMessageNotFound
 	}
 
-	dmm := msg.Metadata.(*metaid.MessageMetadata).DirectMediaMeta
+	msgMeta := msg.Metadata.(*metaid.MessageMetadata)
+	dmm := msgMeta.DirectMediaMeta
+	if mediaInfo.Type == metaid.DirectMediaTypeMetaLinkPreview {
+		if mediaInfo.LinkPreviewIndex >= len(msgMeta.LinkPreviewMediaMeta) {
+			return nil, fmt.Errorf("link preview %d not found", mediaInfo.LinkPreviewIndex)
+		}
+		dmm = msgMeta.LinkPreviewMediaMeta[mediaInfo.LinkPreviewIndex]
+	}
 	if dmm == nil {
 		return nil, fmt.Errorf("message does not have direct media metadata")
 	}
 
 	switch mediaInfo.Type {
-	case metaid.DirectMediaTypeMetaV1, metaid.DirectMediaTypeMetaV2:
+	case metaid.DirectMediaTypeMetaV1, metaid.DirectMediaTypeMetaV2, metaid.DirectMediaTypeMetaLinkPreview:
 		var info *mediadl.DirectMediaMeta
 		err = json.Unmarshal(dmm, &info)
 		if err != nil {
@@ -80,7 +93,7 @@ func (m *MetaConnector) Download(ctx context.Context, mediaID networkid.MediaID,
 			if refreshErr != nil {
 				log.Warn().Err(refreshErr).Msg("Failed to refresh media URL")
 				// Return the original error if refresh failed
-				return nil, err
+				return nil, mediadl.WrapDirectMediaError(err)
 			}
 
 			log.Debug().Str("refreshed_url", refreshedURL).Msg("Successfully refreshed media URL")
@@ -88,7 +101,7 @@ func (m *MetaConnector) Download(ctx context.Context, mediaID networkid.MediaID,
 		}
 
 		if err != nil {
-			return nil, err
+			return nil, mediadl.WrapDirectMediaError(err)
 		}
 
 		return &mediaproxy.GetMediaResponseData{
@@ -107,13 +120,34 @@ func (m *MetaConnector) Download(ctx context.Context, mediaID networkid.MediaID,
 		if ul == nil || !ul.Client.IsLoggedIn() {
 			return nil, fmt.Errorf("%w: login %s not found for download", bridgev2.ErrNotLoggedIn, mediaInfo.UserID)
 		}
-		e2eeClient := ul.Client.(*MetaClient).E2EEClient
+		client := ul.Client.(*MetaClient)
+		e2eeClient := client.E2EEClient
 		if e2eeClient == nil {
 			return nil, fmt.Errorf("%w: e2ee client of %s not connected", bridgev2.ErrNotLoggedIn, mediaInfo.UserID)
 		}
 		return &mediaproxy.GetMediaResponseFile{
 			Callback: func(f *os.File) (*mediaproxy.FileMeta, error) {
-				return &mediaproxy.FileMeta{}, e2eeClient.DownloadToFile(ctx, info, f)
+				err := e2eeClient.DownloadToFile(ctx, info, f)
+				if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) && client.canBackfillEncrypted() {
+					path, refreshErr := m.refreshArchiveMediaPath(ctx, client, msg, info)
+					if refreshErr != nil {
+						zerolog.Ctx(ctx).Warn().Err(refreshErr).AnErr("original_error", err).Msg("Failed to refresh encrypted media path from secure history")
+					} else {
+						info.DirectPath = path
+						if _, err = f.Seek(0, io.SeekStart); err != nil {
+							return nil, fmt.Errorf("failed to seek to start of media file: %w", err)
+						} else if err = f.Truncate(0); err != nil {
+							return nil, fmt.Errorf("failed to truncate media file: %w", err)
+						}
+						err = e2eeClient.DownloadToFile(ctx, info, f)
+					}
+				}
+				if errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith403) ||
+					errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith404) ||
+					errors.Is(err, whatsmeow.ErrMediaDownloadFailedWith410) {
+					err = fmt.Errorf("%w: %w", mautrix.MNotFound.WithMessage("Media no longer exists"), err)
+				}
+				return &mediaproxy.FileMeta{}, err
 			},
 		}, nil
 	default:
@@ -141,6 +175,25 @@ func (m *MetaConnector) refreshMediaURL(
 	return "", fmt.Errorf("no refresh identifiers available")
 }
 
+func (m *MetaConnector) getAlreadyRefreshedURL(ctx context.Context, msg *database.Message, info *mediadl.DirectMediaMeta) string {
+	current, err := m.Bridge.DB.Message.GetPartByID(ctx, msg.Room.Receiver, msg.ID, msg.PartID)
+	if err != nil || current == nil {
+		return ""
+	}
+	meta, ok := current.Metadata.(*metaid.MessageMetadata)
+	if !ok || meta.DirectMediaMeta == nil {
+		return ""
+	}
+	var dmm mediadl.DirectMediaMeta
+	if json.Unmarshal(meta.DirectMediaMeta, &dmm) != nil ||
+		refreshKey(&dmm.MediaRefreshMeta) != refreshKey(&info.MediaRefreshMeta) ||
+		dmm.URL == info.URL ||
+		time.Now().After(dmm.ExpiresAt.Add(-5*time.Minute)) {
+		return ""
+	}
+	return dmm.URL
+}
+
 // refreshBlobMedia re-fetches messages to get fresh attachment URLs.
 // It updates all fetched messages in the database, not just the one we need.
 func (m *MetaConnector) refreshBlobMedia(
@@ -154,6 +207,12 @@ func (m *MetaConnector) refreshBlobMedia(
 	threadKey := msg.Metadata.(*metaid.MessageMetadata).GetFBThreadKey(msg.Room.ID)
 	if threadKey == 0 {
 		return "", fmt.Errorf("invalid thread key")
+	}
+
+	client.mediaRefreshLock.Lock(threadKey)
+	defer client.mediaRefreshLock.Unlock(threadKey)
+	if freshURL := m.getAlreadyRefreshedURL(ctx, msg, info); freshURL != "" {
+		return freshURL, nil
 	}
 
 	// Parse message ID for the target message
@@ -170,11 +229,23 @@ func (m *MetaConnector) refreshBlobMedia(
 		Int("part_index", info.PartIndex).
 		Msg("Refreshing blob media by re-fetching messages")
 
+	doneCh := make(chan struct{})
+	collector := &BackfillCollector{
+		MaxMessages: 1,
+		Done: sync.OnceFunc(func() {
+			close(doneCh)
+		}),
+	}
+	if !client.addBackfillCollector(threadKey, collector) {
+		return "", fmt.Errorf("backfill collector already exists for thread %d", threadKey)
+	}
+	defer client.removeBackfillCollector(threadKey, collector)
+
 	// Re-fetch messages around the target
-	resp, err := client.Client.ExecuteTasks(ctx, &socket.FetchMessagesTask{
+	_, err := client.Client.ExecuteTasks(ctx, &socket.FetchMessagesTask{
 		ThreadKey:            threadKey,
 		Direction:            0,
-		ReferenceTimestampMs: msg.Timestamp.UnixMilli(),
+		ReferenceTimestampMs: msg.Timestamp.UnixMilli() + 1,
 		ReferenceMessageId:   fbMsgID.ID,
 		SyncGroup:            1,
 		Cursor:               client.Client.GetCursor(1),
@@ -182,15 +253,40 @@ func (m *MetaConnector) refreshBlobMedia(
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch messages: %w", err)
 	}
-
-	// Collect all fetched messages
-	upsertMap, insertMsgs := resp.WrapMessages()
-	var allMessages []*table.WrappedMessage
-	for _, upsert := range upsertMap {
-		allMessages = append(allMessages, upsert.Messages...)
+	select {
+	case <-doneCh:
+	case <-time.After(BackfillForwardTimeout):
+		return "", fmt.Errorf("timed out waiting for re-fetched messages")
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	allMessages = append(allMessages, insertMsgs...)
+	return m.applyRefreshedMediaURLs(ctx, msg, fbMsgID, info, collector.UpsertMessages.Messages)
+}
 
+func refreshKey(meta *mediadl.MediaRefreshMeta) string {
+	if meta.ItemIndex != nil {
+		return fmt.Sprintf("%s/item/%d", meta.AttachmentFBID, *meta.ItemIndex)
+	} else if meta.TemplateIndex != nil {
+		return fmt.Sprintf("%s/template/%d", meta.AttachmentFBID, *meta.TemplateIndex)
+	}
+	return meta.AttachmentFBID
+}
+
+func refreshedExpiry(url string, expiresAtMs int64) time.Time {
+	if expiresAtMs != 0 {
+		return time.UnixMilli(expiresAtMs)
+	}
+	return mediadl.ParseExpiryFromURL(url)
+}
+
+func (m *MetaConnector) applyRefreshedMediaURLs(
+	ctx context.Context,
+	msg *database.Message,
+	fbMsgID metaid.ParsedFBMessageID,
+	info *mediadl.DirectMediaMeta,
+	allMessages []*table.WrappedMessage,
+) (string, error) {
+	log := zerolog.Ctx(ctx)
 	var resultURL string
 	var updatedCount int
 
@@ -232,6 +328,41 @@ func (m *MetaConnector) refreshBlobMedia(
 			}
 		}
 
+		for _, att := range wrappedMsg.XMAAttachments {
+			if att.AttachmentFbid == "" {
+				continue
+			}
+			for _, item := range att.Items {
+				url, expiry := item.PreviewUrl, item.PreviewUrlExpirationTimestampMs
+				if url == "" {
+					url, expiry = item.ImageUrl, 0
+				}
+				if url == "" {
+					url, expiry = item.PlayableUrl, item.PlayableUrlExpirationTimestampMs
+				}
+				if url != "" {
+					key := refreshKey(&mediadl.MediaRefreshMeta{AttachmentFBID: att.AttachmentFbid, ItemIndex: ptr.Ptr(int(item.AttachmentIndex))})
+					attachmentURLs[key] = url
+					attachmentExpiry[key] = refreshedExpiry(url, expiry)
+				}
+			}
+			for idx, url := range msgconv.XMABloksTemplateImageURLs(att.XmaDataclass) {
+				key := refreshKey(&mediadl.MediaRefreshMeta{AttachmentFBID: att.AttachmentFbid, TemplateIndex: ptr.Ptr(idx)})
+				attachmentURLs[key] = url
+				attachmentExpiry[key] = refreshedExpiry(url, 0)
+			}
+			url := att.PlayableUrl
+			expiry := att.PlayableUrlExpirationTimestampMs
+			if url == "" {
+				url = att.PreviewUrl
+				expiry = att.PreviewUrlExpirationTimestampMs
+			}
+			if url != "" {
+				attachmentURLs[att.AttachmentFbid] = url
+				attachmentExpiry[att.AttachmentFbid] = time.UnixMilli(expiry)
+			}
+		}
+
 		if len(attachmentURLs) == 0 {
 			continue
 		}
@@ -260,8 +391,8 @@ func (m *MetaConnector) refreshBlobMedia(
 				continue
 			}
 
-			freshURL, hasFreshURL := attachmentURLs[dmm.AttachmentFBID]
-			freshExpiry := attachmentExpiry[dmm.AttachmentFBID]
+			freshURL, hasFreshURL := attachmentURLs[refreshKey(&dmm.MediaRefreshMeta)]
+			freshExpiry := attachmentExpiry[refreshKey(&dmm.MediaRefreshMeta)]
 
 			if !hasFreshURL || freshURL == dmm.URL {
 				// No update needed
@@ -291,13 +422,13 @@ func (m *MetaConnector) refreshBlobMedia(
 				Msg("Updated attachment URL in database")
 
 			// Check if this is the attachment we're looking for
-			if wrappedMsg.MessageId == fbMsgID.ID && dmm.AttachmentFBID == info.AttachmentFBID {
+			if wrappedMsg.MessageId == fbMsgID.ID && refreshKey(&dmm.MediaRefreshMeta) == refreshKey(&info.MediaRefreshMeta) {
 				resultURL = freshURL
 			}
 		}
 
 		// Also check by part index for the target message if we haven't found our result
-		if wrappedMsg.MessageId == fbMsgID.ID && resultURL == "" {
+		if wrappedMsg.MessageId == fbMsgID.ID && resultURL == "" && info.ItemIndex == nil && info.TemplateIndex == nil {
 			if info.PartIndex >= 0 && info.PartIndex < len(wrappedMsg.BlobAttachments) {
 				att := wrappedMsg.BlobAttachments[info.PartIndex]
 				url := att.PlayableUrl
@@ -318,4 +449,65 @@ func (m *MetaConnector) refreshBlobMedia(
 	}
 
 	return "", fmt.Errorf("target attachment not found in re-fetched messages")
+}
+
+func (m *MetaConnector) refreshArchiveMediaPath(
+	ctx context.Context,
+	client *MetaClient,
+	msg *database.Message,
+	info *msgconv.DirectMediaWhatsApp,
+) (string, error) {
+	waMsgID, ok := metaid.ParseMessageID(msg.ID).(metaid.ParsedWAMessageID)
+	if !ok {
+		return "", fmt.Errorf("not a WhatsApp message ID: %s", msg.ID)
+	} else if info.ObjectID == "" || info.ServerMediaType == "" {
+		return "", fmt.Errorf("media is missing its object ID or type")
+	}
+	threadKey := metaid.ParseFBPortalID(msg.Room.ID)
+	client.mediaRefreshLock.Lock(threadKey)
+	defer client.mediaRefreshLock.Unlock(threadKey)
+	if path := m.getStoredWhatsAppMediaPath(ctx, msg); path != "" && path != info.DirectPath {
+		return path, nil
+	}
+	path, err := client.Client.GetSecureHistoryClient().ResignAttachmentPath(
+		ctx, client.historyDevice(), strconv.FormatInt(threadKey, 10), waMsgID.ID, info.ObjectID, info.ServerMediaType, msg.Timestamp,
+	)
+	if err != nil {
+		return "", err
+	}
+	current, err := m.Bridge.DB.Message.GetPartByID(ctx, msg.Room.Receiver, msg.ID, msg.PartID)
+	if err != nil {
+		return "", err
+	} else if current == nil {
+		return "", fmt.Errorf("message not found")
+	}
+	meta := current.Metadata.(*metaid.MessageMetadata)
+	var stored msgconv.DirectMediaWhatsApp
+	if err = json.Unmarshal(meta.DirectMediaMeta, &stored); err != nil {
+		return "", err
+	}
+	stored.DirectPath = path
+	meta.DirectMediaMeta, err = json.Marshal(&stored)
+	if err != nil {
+		return "", err
+	} else if err = m.Bridge.DB.Message.Update(ctx, current); err != nil {
+		return "", fmt.Errorf("failed to save refreshed media path: %w", err)
+	}
+	return path, nil
+}
+
+func (m *MetaConnector) getStoredWhatsAppMediaPath(ctx context.Context, msg *database.Message) string {
+	current, err := m.Bridge.DB.Message.GetPartByID(ctx, msg.Room.Receiver, msg.ID, msg.PartID)
+	if err != nil || current == nil {
+		return ""
+	}
+	meta, ok := current.Metadata.(*metaid.MessageMetadata)
+	if !ok || meta.DirectMediaMeta == nil {
+		return ""
+	}
+	var stored msgconv.DirectMediaWhatsApp
+	if json.Unmarshal(meta.DirectMediaMeta, &stored) != nil {
+		return ""
+	}
+	return stored.DirectPath
 }

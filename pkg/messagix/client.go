@@ -34,6 +34,7 @@ type EventHandler func(ctx context.Context, evt any)
 type Config struct {
 	ClientSettings            exhttp.ClientSettings
 	LogRedactedLoginResponses bool
+	NativeMailbox             bool
 }
 
 type Client struct {
@@ -57,6 +58,7 @@ type Client struct {
 	eventHandler EventHandler
 	configs      *httpclient.Configs
 	syncManager  *SyncManager
+	lastReload   time.Time
 
 	cookies *cookies.Cookies
 
@@ -71,7 +73,10 @@ type Client struct {
 	catRefreshLock         sync.Mutex
 	unnecessaryCATRequests int
 
-	receiverFetch receiverFetchState
+	receiverFetch        receiverFetchState
+	mailboxResnapshot    mailboxResnapshotState
+	nativeMailbox        nativeMailboxState
+	nativeMailboxEnabled bool
 
 	stopCurrentConnections atomic.Pointer[context.CancelFunc]
 	connectionLoopStopped  *exsync.Event
@@ -95,10 +100,14 @@ func NewClient(cookies *cookies.Cookies, logger zerolog.Logger, cfg *Config) *Cl
 		connectionLoopStopped: exsync.NewEvent(),
 		canSendMessages:       exsync.NewEvent(),
 		socketSyncWaiters:     exsync.NewMap[int64, chan *PublishResponseData](),
+		nativeMailboxEnabled:  cfg.NativeMailbox,
 	}
 	cli.configs = httpclient.NewConfigs(cli)
 	cli.http = httpclient.NewHTTPClient(cli, cli.configs, cfg.ClientSettings)
 	cli.http.LogRedactedLoginResponses = cfg.LogRedactedLoginResponses
+	cli.http.OnCookiesUpdated = func(ctx context.Context) {
+		cli.HandleEvent(ctx, &CookiesUpdatedEvent{})
+	}
 	cli.nextTaskID.Store(-1) // start from 0
 	cli.connectionLoopStopped.Set()
 
@@ -147,6 +156,8 @@ type dumpedState struct {
 	PacketsSent uint16
 	SessionID   int64
 	Timestamp   time.Time
+
+	MailboxActivity map[int64]int64 `json:",omitempty"`
 }
 
 func (c *Client) DumpState() (json.RawMessage, error) {
@@ -157,13 +168,17 @@ func (c *Client) DumpState() (json.RawMessage, error) {
 		Configs:     c.configs,
 		SyncStore:   c.syncManager.store,
 		PacketsSent: uint16(c.packetsSent.Load()),
-		Timestamp:   time.Now(),
+		Timestamp:   c.lastReload,
+
+		MailboxActivity: c.mailboxResnapshot.dumpActivity(),
 	})
 }
 
 const MaxCachedStateAge = 24 * time.Hour
+const MaxCachedStateAgeWithoutOpenWrite = 2 * time.Hour
 
 var ErrCachedStateTooOld = errors.New("cached state is too old")
+var ErrCachedStateWithoutOpenWrite = errors.New("cached state has messenger open write disabled")
 
 func (c *Client) LoadState(state json.RawMessage) error {
 	if c == nil {
@@ -172,15 +187,21 @@ func (c *Client) LoadState(state json.RawMessage) error {
 	var dumped dumpedState
 	if err := json.Unmarshal(state, &dumped); err != nil {
 		return err
-	} else if !dumped.Timestamp.IsZero() && time.Since(dumped.Timestamp) > MaxCachedStateAge {
+	} else if time.Since(dumped.Timestamp) > MaxCachedStateAge {
 		return fmt.Errorf("%w (created at %s)", ErrCachedStateTooOld, dumped.Timestamp)
+	} else if c.Platform.IsMessenger() && dumped.Configs != nil && !dumped.Configs.MessengerOpenWrite &&
+		time.Since(dumped.Timestamp) > MaxCachedStateAgeWithoutOpenWrite {
+		return fmt.Errorf("%w (created at %s)", ErrCachedStateWithoutOpenWrite, dumped.Timestamp)
 	}
 
 	c.configs = dumped.Configs
 	c.configs.SetClient(c)
 	c.http.SetConfigs(c.configs)
+	c.lastReload = dumped.Timestamp
 	c.syncManager = c.newSyncManager()
 	c.syncManager.store = dumped.SyncStore
+	c.syncManager.syncParams = &c.configs.BrowserConfigTable.LSPlatformMessengerSyncParams
+	c.mailboxResnapshot.lastActivity = dumped.MailboxActivity
 	c.updateSocketIDs()
 	c.packetsSent.Store(uint32(dumped.PacketsSent))
 	c.socketWasSynced.Store(true)
@@ -205,6 +226,10 @@ func (c *Client) LoadMessagesPage(ctx context.Context) (types.UserInfo, *table.L
 	ls, err := c.setupConfigs(ctx, moduleLoader.LS)
 	if err != nil {
 		return nil, nil, err
+	}
+	c.lastReload = time.Now()
+	if ls != nil {
+		c.mailboxResnapshot.updateActivity(ls.LSDeleteThenInsertThread)
 	}
 	currentUser := &c.configs.BrowserConfigTable.CurrentUserInitialData
 	return currentUser, ls, nil
@@ -268,9 +293,11 @@ func (c *Client) Connect(ctx context.Context) error {
 	if oldCancel != nil {
 		(*oldCancel)()
 	}
+	c.stopMailboxResnapshotIfCurrent(&cancel)
 	c.connectionLoopStopped.Clear()
 	go func() {
 		defer func() {
+			cancel()
 			if c.stopCurrentConnections.Load() == &cancel {
 				c.connectionLoopStopped.Set()
 			}
@@ -278,9 +305,17 @@ func (c *Client) Connect(ctx context.Context) error {
 		connectionAttempts := 1
 		var reconnectIn time.Duration
 		for {
+			if ctx.Err() != nil {
+				return
+			}
+			resnapshotSession := c.startMailboxResnapshotSession(&cancel, ctx)
+			if resnapshotSession == 0 {
+				return
+			}
 			c.canSendMessages.Clear() // In case we're reconnecting from a normal network error
 			connectStart := time.Now()
 			err := c.socket.Connect(ctx)
+			c.mailboxResnapshot.stopSession(resnapshotSession)
 			c.clearSocketSyncWaiters()
 			c.canSendMessages.Clear()
 			if ctx.Err() != nil {
@@ -313,7 +348,12 @@ func (c *Client) Connect(ctx context.Context) error {
 				}
 			}
 			if err != nil {
-				c.Logger.Err(err).Dur("reconnect_in", reconnectIn).Msg("Error in connection, reconnecting")
+				logLevel := zerolog.ErrorLevel
+				if reconnectIn == 0 {
+					// Meta closes long-lived connections routinely
+					logLevel = zerolog.WarnLevel
+				}
+				c.Logger.WithLevel(logLevel).Err(err).Dur("reconnect_in", reconnectIn).Msg("Error in connection, reconnecting")
 			} else {
 				c.Logger.Warn().Dur("reconnect_in", reconnectIn).Msg("Connection closed without error, reconnecting")
 			}
@@ -322,7 +362,7 @@ func (c *Client) Connect(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			}
-			c.http.UpdateProxy("reconnect")
+			c.http.UpdateProxy(ctx, "reconnect")
 		}
 	}()
 	return nil
@@ -336,6 +376,7 @@ func (c *Client) Disconnect() {
 		(*fn)()
 	}
 	c.StopPresenceStream()
+	c.mailboxResnapshot.stop()
 	c.socket.Disconnect()
 	if !c.connectionLoopStopped.WaitTimeout(5 * time.Second) {
 		c.Logger.Warn().Msg("Connection loop didn't stop in time")

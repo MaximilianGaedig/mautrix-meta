@@ -4,7 +4,6 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/json"
-	"sync/atomic"
 
 	"go.mau.fi/util/exerrors"
 	"go.mau.fi/util/random"
@@ -19,17 +18,36 @@ import (
 )
 
 type MessageMetadata struct {
-	FBThreadKey   int64 `json:"fb_thread_key,omitempty"`
-	EditTimestamp int64 `json:"edit_timestamp,omitempty"`
+	FBThreadKey     int64  `json:"fb_thread_key,omitempty"`
+	IGItemID        string `json:"ig_item_id,omitempty"`
+	IGClientContext string `json:"ig_client_context,omitempty"`
+	IGItemType      string `json:"ig_item_type,omitempty"`
+	ViewLimit       int    `json:"view_limit,omitzero"`
+	EditTimestamp   int64  `json:"edit_timestamp,omitempty"`
 	// Default direct media meta. Used for blob media, whatsapp media and old XMA media
 	DirectMediaMeta json.RawMessage `json:"direct_media_meta,omitempty"`
 	// New XMA direct media meta.
-	XMADirectMediaMeta json.RawMessage `json:"xma_media_meta,omitempty"`
+	XMADirectMediaMeta   json.RawMessage   `json:"xma_media_meta,omitempty"`
+	LinkPreviewMediaMeta []json.RawMessage `json:"link_preview_media_meta,omitempty"`
 	// Metadata for postponed fetching of XMA media.
 	XMAFetchMeta *XMAFetchMeta `json:"xma_fetch_meta,omitempty"`
 	XMAFetched   bool          `json:"xma_fetched,omitempty"`
-	// Set on the message that carries a poll.
-	Poll *PollMetadata `json:"poll,omitempty"`
+
+	PollID        int64              `json:"poll_id,omitzero"`
+	PollQuestion  string             `json:"poll_question,omitempty"`
+	PollAnswers   []table.PollOption `json:"poll_answers,omitempty"`
+	PollOptions   map[string]int64   `json:"poll_options,omitempty"`
+	PollVotes     map[int64]PollVote `json:"poll_votes,omitempty"`
+	PollFetched   bool               `json:"poll_fetched,omitzero"`
+	PollUpdatedMS int64              `json:"poll_updated_ms,omitzero"`
+	PollResponse  bool               `json:"poll_response,omitzero"`
+
+	DecryptionFailed bool `json:"decryption_failed,omitempty"`
+}
+
+type PollVote struct {
+	OptionIDs   []int64 `json:"option_ids"`
+	TimestampMS int64   `json:"timestamp_ms"`
 }
 
 func (m *MessageMetadata) GetFBThreadKey(portalID networkid.PortalID) int64 {
@@ -59,15 +77,20 @@ type UserLoginMetadata struct {
 	IGID                   string                        `json:"igid,omitempty"`
 	NativeSession          *types.NativeSession          `json:"native_session,omitempty"`
 	NativePushKeys         *pushcrypto.NativePushKeys    `json:"native_push_keys,omitempty"`
+	NativePushToken        string                        `json:"native_push_token,omitempty"`
 	InstagramNativeSession *types.InstagramNativeSession `json:"instagram_native_session,omitempty"`
 	HistoryDevice          *securehistory.Device         `json:"history_device,omitempty"`
 	// CallDeviceID is the stable device id of the call-signalling
 	// channels (x-dgw-deviceid on rpsignaling, cid on /t_rtc_multi).
-	CallDeviceID string `json:"call_device_id,omitempty"`
+	CallDeviceID          string `json:"call_device_id,omitempty"`
+	HistorySkipped        bool   `json:"history_skipped,omitempty"`
+	NativeMailboxCursor   string `json:"native_mailbox_cursor,omitempty"`
+	NativeMailboxSentinel string `json:"native_mailbox_sentinel,omitempty"`
 
 	// Thread backfill state
-	BackfillCompleted     bool `json:"backfill_completed,omitempty"`
-	E2EEBackfillCompleted bool `json:"e2ee_backfill_completed,omitempty"`
+	BackfillCompleted     bool   `json:"backfill_completed,omitempty"`
+	E2EEBackfillCompleted bool   `json:"e2ee_backfill_completed,omitempty"`
+	ThreadBackfillCursor  string `json:"thread_backfill_cursor,omitempty"`
 
 	// FriendRequestsSentAt is when this login last asked Meta to send a friend request, in unix
 	// seconds, kept only as far back as the rate limit looks. Stored rather than held in memory
@@ -77,8 +100,11 @@ type UserLoginMetadata struct {
 
 func (m *UserLoginMetadata) CopyFrom(other any) {
 	updated := *other.(*UserLoginMetadata)
-	if m.Platform.IsMessenger() && updated.Platform.IsMessenger() && m.HistoryDevice != nil {
-		updated.HistoryDevice = m.HistoryDevice
+	if m.Platform.IsMessenger() && updated.Platform.IsMessenger() {
+		if m.HistoryDevice != nil {
+			updated.HistoryDevice = m.HistoryDevice
+		}
+		updated.HistorySkipped = m.HistorySkipped
 	}
 	*m = updated
 }
@@ -105,8 +131,9 @@ type PortalMetadata struct {
 	IGThreadID string `json:"ig_thread_id,omitempty"`
 
 	EphemeralSettingTimestamp int64 `json:"ephemeral_setting_timestamp,omitempty"`
+	CheckedActivityTS         int64 `json:"checked_activity_ts,omitempty"`
 
-	FetchAttempted atomic.Bool `json:"-"`
+	CommunitySyncStale bool `json:"community_sync_stale,omitempty"`
 }
 
 func (meta *PortalMetadata) JID(id networkid.PortalID) waTypes.JID {

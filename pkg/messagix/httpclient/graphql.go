@@ -2,9 +2,9 @@ package httpclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -28,7 +28,7 @@ import (
 // completely different API that takes a ton of different parameters
 // and is used by a different client, despite also being called
 // "graphql" in the url.
-func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc, appID string, inner bloks.BloksParamsInner, deviceID string, familyDeviceID string) (*bloks.BloksBundle, error) {
+func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc, appID string, inner bloks.BloksParamsInner, deviceID, familyDeviceID, machineID string) (*bloks.BloksBundle, error) {
 	c.log.Debug().Str("bloks_app", appID).Msg("Making Bloks request")
 
 	variables := bloks.NewBloksRequest(doc, appID, inner)
@@ -74,8 +74,7 @@ func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc, 
 		headers.Set("x-fb-rmd", "fail=Server:INVALID_MAP,Default:INVALID_MAP;v=;ip=;tkn=;reqTime=0;recvTime=0")
 		headers.Set("x-graphql-client-library", "pando")
 
-		// Not clear if this needs to be remembered
-		headers.Set("x-meta-usdid-uuid", strings.ToUpper(uuid.New().String()))
+		headers.Set("x-meta-usdid-uuid", cmp.Or(c.USDID, strings.ToUpper(uuid.New().String())))
 
 		// Skip setting encoding headers since it messes up
 		// our own http library
@@ -99,15 +98,14 @@ func (c *HTTPClient) MakeBloksRequest(ctx context.Context, doc *bloks.BloksDoc, 
 		headers.Set("x-fb-net-hni", "310260")
 		headers.Set("x-fb-sim-hni", "310240")
 
-		// This probably needs to come from somewhere
-		headers.Set("x-fb-integrity-machine-id", string(random.StringBytes(24)))
+		if machineID != "" {
+			headers.Set("x-fb-integrity-machine-id", machineID)
+		}
 
-		// Meaning unclear
-		did := uuid.New().String()
-		headers.Set("x-zero-f-device-id", did)
-		headers.Set("x-zero-eh", hex.EncodeToString(random.Bytes(16)))
+		headers.Set("x-zero-f-device-id", familyDeviceID)
+		headers.Set("x-zero-eh", "664c0faaac849cb891d0a261fbb72a12")
 		headers.Set("x-zero-state", "unknown")
-		headers.Set("app-scope-id-header", did)
+		headers.Set("app-scope-id-header", deviceID)
 
 		// Skip setting encoding headers since it messes up
 		// our own http library
@@ -232,22 +230,33 @@ func (c *HTTPClient) MakeGraphQLRequest(ctx context.Context, name string, variab
 	headers.Set("origin", c.parent.GetEndpoint("base_url"))
 	headers.Set("referer", c.parent.GetEndpoint("messages")+"/")
 
-	reqUrl := c.parent.GetEndpoint("graphql")
+	reqUrl := c.parent.GetEndpoint(cmp.Or(graphQLDoc.EndpointName, "graphql"))
 	//c.Logger.Info().Any("url", reqUrl).Any("payload", string(payloadBytes)).Any("headers", headers).Msg("Sending graphQL request.")
 	var resp *http.Response
 	var respData []byte
 	if graphQLDoc.NoRetry {
 		resp, respData, err = c.MakeRequestOnce(ctx, reqUrl, "POST", headers, payloadBytes, types.FORM)
 	} else {
-		resp, respData, err = c.makeRequest(ctx, c.GetHTTPClient, reqUrl, "POST", headers, payloadBytes, types.FORM, func(e *zerolog.Event) *zerolog.Event {
+		getClient := c.GetHTTPClient
+		if graphQLDoc.SlowQuery {
+			getClient = c.lsSyncClient
+		}
+		resp, respData, err = c.makeRequest(ctx, getClient, reqUrl, "POST", headers, payloadBytes, types.FORM, func(e *zerolog.Event) *zerolog.Event {
 			return e.Str("graphql_method", name)
 		})
 	}
 	if err == nil && resp != nil {
-		c.parent.GetCookies().UpdateFromResponse(resp)
+		c.updateCookies(ctx, resp)
 	}
 	respData = bytes.TrimPrefix(respData, AntiJSPrefix)
 	return resp, respData, err
+}
+
+func wrapLSGraphQLError(resp *types.ErrorResponse, err error) error {
+	if resp.IsRateLimited() {
+		return fmt.Errorf("%w: %w", ErrRateLimited, err)
+	}
+	return err
 }
 
 func (c *HTTPClient) MakeLSRequest(ctx context.Context, variables *graphql.LSPlatformGraphQLLightspeedVariables, reqType int) (*table.LSTable, error) {
@@ -293,9 +302,12 @@ func (c *HTTPClient) MakeLSRequest(ctx context.Context, variables *graphql.LSPla
 			Int("error_code", graphQLData.ErrorCode).
 			Msg("GraphQL error in lightspeed request")
 		if graphQLData.Data == nil {
-			return nil, fmt.Errorf("graphql error %w", &graphQLData.ErrorResponse)
+			return nil, wrapLSGraphQLError(&graphQLData.ErrorResponse, fmt.Errorf("graphql error %w", &graphQLData.ErrorResponse))
 		}
 	} else if graphQLData.Data == nil {
+		if err = graphQLData.WrapGQLErrors(); err != nil {
+			return nil, wrapLSGraphQLError(&graphQLData.ErrorResponse, err)
+		}
 		c.log.Debug().RawJSON("respBody", respBody).Msg("LS response with no data and no error")
 		return nil, fmt.Errorf("graphql request didn't return data")
 	}
@@ -307,9 +319,13 @@ func (c *HTTPClient) MakeLSRequest(ctx context.Context, variables *graphql.LSPla
 	} else if graphQLData.Data.Viewer.LightspeedWebRequest != nil {
 		lightSpeedRes = []byte(graphQLData.Data.Viewer.LightspeedWebRequest.Payload)
 		deps = graphQLData.Data.Viewer.LightspeedWebRequest.Dependencies
-	} else {
-		if graphQLData.Errors != nil {
-			return nil, graphQLData.WrapGQLErrors()
+	}
+	if len(lightSpeedRes) == 0 {
+		if err = graphQLData.AsError(); err != nil {
+			if graphQLData.ErrorCode != 0 {
+				err = fmt.Errorf("graphql error %w", err)
+			}
+			return nil, wrapLSGraphQLError(&graphQLData.ErrorResponse, err)
 		}
 		c.log.Debug().RawJSON("respBody", respBody).Msg("LS response with no lightspeed response data and no error")
 		return nil, fmt.Errorf("graphql request didn't return LS data")

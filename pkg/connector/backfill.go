@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -165,6 +166,7 @@ func (m *MetaClient) requestMoreHistory(ctx context.Context, threadID, minTimest
 			Int64("thread_id", threadID).
 			Int64("min_timestamp_ms", minTimestampMS).
 			Str("min_message_id", minMessageID).
+			Strs("response_table_fields", resp.NonNilFields()).
 			Msg("Requested more history")
 		return true
 	}
@@ -219,25 +221,30 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
 					Int64("bundled_min_ts", upsert.Range.MinTimestampMs).
 					Int64("anchor_ts", anchorTS).
 					Msg("Forward backfill has all messages already")
-				return m.wrapBackfillEvents(ctx, params.Portal, upsert, params.AnchorMessage, params.Forward), nil
+				return m.wrapBackfillEvents(ctx, params.Portal, upsert, params.AnchorMessage, params.Forward)
 			}
 		}
 		var oldestMessageID string
 		var oldestMessageTS int64
+		var anchorID metaid.ParsedFBMessageID
+		var anchorIsFB bool
+		if params.AnchorMessage != nil {
+			anchorID, anchorIsFB = metaid.ParseMessageID(params.AnchorMessage.ID).(metaid.ParsedFBMessageID)
+		}
 		if upsert != nil {
 			oldestMessageID = upsert.Range.MinMessageId
 			oldestMessageTS = upsert.Range.MinTimestampMs
-		} else if cursor != nil {
+		} else if cursor != nil && cursor.MessageID != "" {
 			oldestMessageID = cursor.MessageID
 			oldestMessageTS = cursor.Timestamp
-		} else if params.AnchorMessage != nil {
-			parsedID, ok := metaid.ParseMessageID(params.AnchorMessage.ID).(metaid.ParsedFBMessageID)
-			if !ok {
-				zerolog.Ctx(ctx).Warn().Msg("Can't backfill with non-FB message ID")
-				return nil, nil
-			}
-			oldestMessageID = parsedID.ID
+		} else if anchorIsFB {
+			oldestMessageID = anchorID.ID
 			oldestMessageTS = params.AnchorMessage.Timestamp.UnixMilli()
+		} else if cursor != nil {
+			oldestMessageTS = cursor.Timestamp
+		} else if params.AnchorMessage != nil {
+			zerolog.Ctx(ctx).Warn().Msg("Can't backfill with non-FB message ID")
+			return nil, nil
 		} else {
 			zerolog.Ctx(ctx).Warn().Msg("Can't backfill chat with no messages")
 			return nil, nil
@@ -297,7 +304,11 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
 					zerolog.Ctx(ctx).Warn().Msg("Backfill collector did not call done, but has all messages")
 					break Loop
 				} else if time.Since(start) > timeout {
-					zerolog.Ctx(ctx).Error().Msg("Waiting for backfill collector timed out")
+					zerolog.Ctx(ctx).Error().
+						Int64("thread_type", int64(params.Portal.Metadata.(*metaid.PortalMetadata).ThreadType)).
+						Int64("reference_timestamp_ms", oldestMessageTS).
+						Int("re_requests", min(timeouts, MaxBackfillReRequests)).
+						Msg("Waiting for backfill collector timed out")
 					if ErrorOnBackfillTimeout {
 						return nil, fmt.Errorf("failed to backfill history")
 					}
@@ -322,7 +333,10 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
 			return nil, fmt.Errorf("history cursor did not move backwards")
 		}
 	}
-	response := m.wrapBackfillEvents(ctx, params.Portal, upsert, params.AnchorMessage, params.Forward)
+	response, err := m.wrapBackfillEvents(ctx, params.Portal, upsert, params.AnchorMessage, params.Forward)
+	if err != nil {
+		return nil, err
+	}
 	if cursor != nil {
 		cursor.Timestamp = upsert.Range.MinTimestampMs
 		cursor.MessageID = upsert.Range.MinMessageId
@@ -335,7 +349,7 @@ func (m *MetaClient) fetchFacebookHistory(ctx context.Context, params bridgev2.F
 	return response, nil
 }
 
-func (m *MetaClient) wrapBackfillEvents(ctx context.Context, portal *bridgev2.Portal, upsert *table.UpsertMessages, anchor *database.Message, forward bool) *bridgev2.FetchMessagesResponse {
+func (m *MetaClient) wrapBackfillEvents(ctx context.Context, portal *bridgev2.Portal, upsert *table.UpsertMessages, anchor *database.Message, forward bool) (*bridgev2.FetchMessagesResponse, error) {
 	// The messages are probably already sorted in reverse order (newest to oldest). We want to sort them again to be safe,
 	// but reverse first to make the sorting algorithm's job easier if it's already sorted.
 	slices.Reverse(upsert.Messages)
@@ -344,10 +358,16 @@ func (m *MetaClient) wrapBackfillEvents(ctx context.Context, portal *bridgev2.Po
 		if key == 0 {
 			key = cmp.Compare(a.SecondarySortKey, b.SecondarySortKey)
 		}
+		if key == 0 {
+			key = cmp.Compare(a.MessageId, b.MessageId)
+		}
+		if key == 0 {
+			key = cmp.Compare(a.PollEventType, b.PollEventType)
+		}
 		return key
 	})
 	upsert.Messages = slices.CompactFunc(upsert.Messages, func(a, b *table.WrappedMessage) bool {
-		if a.MessageId == b.MessageId {
+		if a.MessageId == b.MessageId && a.PollEventType == b.PollEventType {
 			zerolog.Ctx(ctx).Debug().
 				Str("message_id", a.MessageId).
 				Bool("attachment_counts_match", len(a.XMAAttachments) == len(b.XMAAttachments) && len(a.BlobAttachments) == len(b.BlobAttachments) && len(a.Stickers) == len(b.Stickers)).
@@ -368,6 +388,7 @@ func (m *MetaClient) wrapBackfillEvents(ctx context.Context, portal *bridgev2.Po
 		}
 	}
 	wrappedMessages := make([]*bridgev2.BackfillMessage, 0, len(upsert.Messages))
+	var deferredPollVotes []*table.WrappedMessage
 	for _, msg := range upsert.Messages {
 		m.handleSubthread(ctx, msg)
 		log := zerolog.Ctx(ctx).With().Str("message_id", msg.MessageId).Logger()
@@ -387,9 +408,19 @@ func (m *MetaClient) wrapBackfillEvents(ctx context.Context, portal *bridgev2.Po
 				Msg("Message ID timestamp mismatch in backfill")
 		}
 		msgID := metaid.MakeFBMessageID(msg.MessageId)
-		m.prepareMessagePoll(ctx, msg)
+		converted, err := m.Main.MsgConv.ToMatrix(ctx, portal, m.Client, m.UserLogin, intent, msgID, msg)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			} else if !errors.Is(err, bridgev2.ErrIgnoringRemoteEvent) {
+				log.Warn().Err(err).Msg("Failed to convert backfill message")
+			} else if msg.PollEventType == table.PollEventVote {
+				deferredPollVotes = append(deferredPollVotes, msg)
+			}
+			continue
+		}
 		wrapped := &bridgev2.BackfillMessage{
-			ConvertedMessage: m.Main.MsgConv.ToMatrix(ctx, portal, m.Client, m.UserLogin, intent, msgID, msg),
+			ConvertedMessage: converted,
 			Sender:           sender,
 			ID:               msgID,
 			Timestamp:        time.UnixMilli(msg.TimestampMs),
@@ -411,5 +442,22 @@ func (m *MetaClient) wrapBackfillEvents(ctx context.Context, portal *bridgev2.Po
 		Messages: wrappedMessages,
 		HasMore:  upsert.Range.HasMoreBefore,
 		MarkRead: upsert.MarkRead,
-	}
+		CompleteCallback: func() {
+			go func() {
+				ctx := context.WithoutCancel(ctx)
+				for _, msg := range upsert.Messages {
+					evt := &FBMessageEvent{WrappedMessage: msg, portalKey: portal.PortalKey, m: m}
+					if msg.PollEventType == table.PollEventCreate {
+						evt.PostHandle(ctx, portal)
+					} else if msg.PollEventType == table.PollEventAddOption {
+						m.UserLogin.QueueRemoteEvent(evt)
+					}
+				}
+				for _, msg := range deferredPollVotes {
+					evt := &FBMessageEvent{WrappedMessage: msg, portalKey: portal.PortalKey, m: m}
+					evt.fetchPollForVote(ctx, portal)
+				}
+			}()
+		},
+	}, nil
 }

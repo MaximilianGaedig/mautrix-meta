@@ -927,7 +927,7 @@ func (s *callSession) matrixICEServers() []webrtc.ICEServer {
 	if !ok {
 		return nil
 	}
-	resp, err := asIntent.Matrix.TurnServer(s.ctx)
+	resp, err := asIntent.Matrix().TurnServer(s.ctx)
 	if err != nil {
 		s.log.Warn().Err(err).Msg("Failed to fetch homeserver TURN server, using no relay on the Matrix leg")
 		return nil

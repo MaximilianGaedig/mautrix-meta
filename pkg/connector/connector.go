@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"sync"
 
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -27,15 +28,20 @@ type MetaConnector struct {
 	rtcFocus rtcFocus
 	// frameCrypt is Messenger's frame-encryption module, for encrypted group calls.
 	frameCrypt frameCryptLoader
+
+	mediaEditCache     MediaEditCache
+	mediaEditCacheLock sync.RWMutex
 }
 
 var (
 	_ bridgev2.NetworkConnector        = (*MetaConnector)(nil)
 	_ bridgev2.MaxFileSizeingNetwork   = (*MetaConnector)(nil)
 	_ bridgev2.NetworkResettingNetwork = (*MetaConnector)(nil)
+	_ bridgev2.ProxyingNetwork         = (*MetaConnector)(nil)
 )
 
 func (m *MetaConnector) Init(bridge *bridgev2.Bridge) {
+	initCapsOnce.Do(initCaps)
 	m.Bridge = bridge
 	m.DeviceStore = sqlstore.NewWithDB(
 		m.Bridge.DB.RawDB,
@@ -47,6 +53,7 @@ func (m *MetaConnector) Init(bridge *bridgev2.Bridge) {
 	m.MsgConv = msgconv.New(bridge, m.DB)
 	m.MsgConv.DisableViewOnce = m.Config.DisableViewOnce
 	m.MsgConv.CallLogShown = m.Config.CallNotices
+	m.mediaEditCache = make(MediaEditCache)
 }
 
 func (m *MetaConnector) Start(ctx context.Context) error {
@@ -62,6 +69,7 @@ func (m *MetaConnector) Start(ctx context.Context) error {
 	m.startPresence(ctx)
 	m.registerCallEventHandlers()
 	m.registerCallActiveRoute()
+	go m.mediaEditCacheExpireLoop(m.Bridge.BackgroundCtx)
 	return nil
 }
 
@@ -81,11 +89,13 @@ func (m *MetaConnector) GetName() bridgev2.BridgeName {
 	}
 }
 
+func (m *MetaConnector) SupportsProxy() {}
+
 func (m *MetaConnector) ResetHTTPTransport() {
 	cfg := m.Bridge.GetHTTPClientSettings()
 	mediadl.SetHTTP(cfg)
-	if m.Config.ProxyMedia && m.Config.Proxy != "" {
-		mediadl.SetProxy(m.Config.Proxy)
+	if m.Config.ProxyMedia && m.Bridge.Config.Proxy.URL != "" {
+		mediadl.SetProxy(m.Bridge.Config.Proxy.URL)
 	}
 	for _, login := range m.Bridge.GetAllCachedUserLogins() {
 		login.Client.(*MetaClient).Client.GetHTTP().SetConfig(cfg)
@@ -99,7 +109,14 @@ func (m *MetaConnector) ResetNetworkConnections() {
 			go client.reconnectAfterNetworkReset()
 		} else {
 			client.Client.ForceReconnect()
-			client.E2EEClient.ResetConnection()
+			if client.waState.StateEvent == status.StateUnknownError {
+				if stop := client.stopE2EEReconnect.Swap(nil); stop != nil {
+					(*stop)()
+				}
+				go client.reconnectE2EE()
+			} else {
+				client.E2EEClient.ResetConnection()
+			}
 		}
 	}
 }

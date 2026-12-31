@@ -52,7 +52,6 @@ func testIGClient(bridging bool) (*IGClient, *sentPresence) {
 		Main:      main,
 		UserLogin: &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "1000"}},
 	}
-	ic.mailboxProcessed.Store(true)
 	return ic, sp
 }
 
