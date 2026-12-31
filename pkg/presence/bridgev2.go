@@ -31,7 +31,7 @@ func GhostSender(br *bridgev2.Bridge) SendFunc {
 // alone, the request has no status_msg.
 func SetGhostPresence(ctx context.Context, ghost *bridgev2.Ghost, p event.Presence) error {
 	as, ok := ghost.Intent.(*matrix.ASIntent)
-	if !ok || as.Matrix == nil {
+	if !ok || as.Matrix() == nil {
 		return fmt.Errorf("ghost intent is %T, not an appservice intent", ghost.Intent)
 	}
 	if err := as.Matrix().EnsureRegistered(ctx); err != nil {
