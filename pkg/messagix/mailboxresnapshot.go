@@ -229,6 +229,9 @@ func (c *Client) handleMailboxSequenceBump(ctx context.Context, tbl *table.LSTab
 		})
 	} else if c.configs.MessengerOpenWrite {
 		c.scheduleMailboxResnapshot(ctx)
+	} else {
+		// New messages may be missing: nothing else will fetch what this bump announces.
+		zerolog.Ctx(ctx).Warn().Msg("Sequence bump without open write")
 	}
 }
 

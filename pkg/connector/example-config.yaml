@@ -72,9 +72,11 @@ archive_tag:
 marketplace_space: true
 # Log raw Bloks payloads and login responses even at debug level, with any user identifiers or credentials redacted.
 log_redacted_login_responses: false
-# Should the bridge prompt for the encrypted backup PIN on login, then backfill from and upload sent messages to encrypted history?
+# Should the bridge prompt for the encrypted backup PIN on login, then backfill from encrypted history?
 # Disabling this also stops backfill and uploads for logins that already entered their PIN.
 e2ee_backfill: false
+# Should messages sent through the bridge also be written to Meta's encrypted history? Needs e2ee_backfill.
+e2ee_history_upload: false
 # Should Messenger Lite logins also receive their mailbox over the native app's stream?
 # Meta's open chat experiment hides new messages from the web stream, which only gets a sequence bump for them.
 # The native stream only starts for logins in that experiment.

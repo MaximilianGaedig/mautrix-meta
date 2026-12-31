@@ -467,15 +467,10 @@ func (m *MetaClient) parseTable(ctx context.Context, tbl *table.LSTable) (innerQ
 		}
 	}
 
+	// Upstream deletes these rooms. That can't be undone and Meta no longer serves those chats in full, so
+	// they're only left out of the sync.
 	for threadKey := range leftThreads {
 		delete(threadExists, threadKey)
-		innerQueue = append(innerQueue, &simplevent.ChatDelete{
-			EventMeta: simplevent.EventMeta{
-				Type:      bridgev2.RemoteEventChatDelete,
-				PortalKey: m.makeFBPortalKey(threadKey, table.GROUP_THREAD),
-			},
-			OnlyForMe: true,
-		})
 	}
 
 	// Deleting a thread will cancel all further events, so handle those first

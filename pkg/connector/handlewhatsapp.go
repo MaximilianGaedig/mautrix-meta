@@ -273,6 +273,10 @@ func (m *MetaClient) handleWAFBCall(evt *events.FBCallEvent) bool {
 	if evt.EventType != "missed" && evt.EventType != "ended" {
 		return true
 	}
+	// The call node tap (calls.go) already reports these calls under its own message ID.
+	if m.callNoticesEnabled() || m.callBridgingEnabled() {
+		return true
+	}
 	if !m.Main.Bridge.QueueRemoteEvent(m.UserLogin, &EnsureWAChatStateEvent{JID: evt.Chat, m: m}).Success {
 		return false
 	}

@@ -75,7 +75,7 @@ func (m *MetaClient) uploadSentMessageToHistory(
 	message armadillo.RealMessageApplicationSub,
 	metadata *waMsgApplication.MessageApplication_Metadata,
 ) {
-	if !m.canBackfillEncrypted() || !m.LoginMeta.Platform.IsMessenger() || chat.Server != waTypes.MessengerServer || metadata == nil || len(metadata.GetFrankingKey()) == 0 {
+	if !m.Main.Config.E2EEHistoryUpload || !m.canBackfillEncrypted() || !m.LoginMeta.Platform.IsMessenger() || chat.Server != waTypes.MessengerServer || metadata == nil || len(metadata.GetFrankingKey()) == 0 {
 		return
 	} else if metadata.GetChatEphemeralSetting().GetEphemeralExpiration() > 0 {
 		return
